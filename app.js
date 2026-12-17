@@ -53,6 +53,10 @@ let gpsWatch = null;
 let gpsAnchor = null;
 let gpsMessage = "";
 let gpsGeneration = 0;
+let gpsLastFix = 0;
+let gpsLastMove = 0;
+let gpsCourseRebased = false;
+let gpsWindow = []; // Distance et heure seulement, sur le dernier kilomètre continu.
 let deferredInstallPrompt = null;
 let serviceWorkerRegistration = null;
 let waitingServiceWorker = null;
@@ -2021,6 +2025,16 @@ function renderLive() {
         <button class="button secondary" type="button" data-action="toggle-pause">Pause</button>
       </div>
       <div id="last-passage" role="status"></div>
+      <section class="gps-controls" aria-label="Suivi GPS">
+        <div class="race-row"><strong id="gps-status" role="status"></strong>
+          <button class="button secondary" type="button" data-action="gps" aria-pressed="false">Activer le GPS</button>
+        </div>
+        <div class="gps-metrics" id="gps-metrics">
+          <div><small>Distance GPS enregistrée</small><b id="gps-distance"></b></div>
+          <div><small id="gps-pace-label"></small><b id="gps-pace"></b><small id="gps-comparison"></small></div>
+        </div>
+        <small>Écran actif uniquement. Les passages restent manuels.</small>
+      </section>
       <details class="live-extra">
         <summary>Distance estimée <span id="manual-distance-value"></span></summary>
         <div class="actions four distance-actions">
@@ -2028,11 +2042,6 @@ function renderLive() {
           <button class="button secondary" type="button" data-action="adjust-distance" data-delta="0.5">+0,5 km</button>
           <button class="button secondary" type="button" data-action="edit-distance">Modifier</button>
           <button class="button secondary" type="button" data-action="snap-distance">Recaler</button>
-        </div>
-        <div class="gps-controls">
-          <button class="button secondary" type="button" data-action="gps" aria-pressed="false">Activer le GPS</button>
-          <p id="gps-status" role="status"></p>
-          <small>Estimation facultative, écran actif uniquement. Aucune position enregistrée. Les passages restent manuels.</small>
         </div>
       </details>
       <details class="live-extra">
@@ -2162,7 +2171,19 @@ function updateLiveView() {
   gpsButton.disabled = paused || !navigator.geolocation;
   gpsButton.setAttribute("aria-pressed", String(gpsWatch !== null));
   put("[data-action='gps']", gpsWatch !== null ? "Désactiver le GPS" : "Activer le GPS");
-  put("#gps-status", !navigator.geolocation ? "GPS indisponible. Distance manuelle." : gpsMessage);
+  const motion = gpsMotion();
+  put("#gps-status", motion);
+  app.querySelector(".gps-controls").classList.toggle("gps-moving", motion === "En mouvement");
+  app.querySelector("#gps-metrics").hidden = gpsWatch === null && !activeRun.gpsMeters;
+  put("#gps-distance", activeRun.gpsMeters < 1000 ? Math.floor(activeRun.gpsMeters) + " m" :
+    (activeRun.gpsMeters / 1000).toLocaleString("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " km");
+  const pace = getGpsPace();
+  put("#gps-pace-label", pace?.full ? "Dernier km GPS" : pace ? "Allure sur " + Math.floor(pace.meters) + " m" :
+    activeRun.gpsLastKmSeconds ? "Dernier km mesuré" : "Allure GPS dès 100 m");
+  put("#gps-pace", pace || activeRun.gpsLastKmSeconds ? formatPace(pace?.seconds ?? activeRun.gpsLastKmSeconds) : "—");
+  const delta = pace ? Math.round(pace.seconds - course.targetSeconds / course.distanceKm) : null;
+  put("#gps-comparison", delta === null ? "" : delta === 0 ? "À l’allure cible" :
+    `${Math.abs(delta)} s/km ${delta < 0 ? "plus vite" : "plus lentement"} que l’objectif`);
 }
 
 function passCheckpoint() {
@@ -2177,7 +2198,7 @@ function passCheckpoint() {
   const entry = createHistoryEntry(checkpoint, actualSeconds, now);
   entry.distanceBeforeKm = activeRun.currentDistanceKm;
   activeRun.history.push(entry);
-  gpsAnchor = null;
+  gpsCourseRebased = true;
   activeRun.currentDistanceKm = checkpoint.distanceKm;
   activeRun.lastCheckpointIndex = activeRun.currentIndex;
   activeRun.currentIndex += 1;
@@ -2203,7 +2224,7 @@ function undoLastPassage() {
   activeRun.currentIndex -= 1;
   activeRun.lastCheckpointIndex = activeRun.currentIndex - 1;
   activeRun.currentDistanceKm = entry.distanceBeforeKm ?? activeRun.history.at(-1)?.distanceKm ?? 0;
-  gpsAnchor = null;
+  gpsCourseRebased = true;
   if (activeRun.status === "finished") {
     activeRun.status = "running";
     activeRun.finishedAt = null;
@@ -2222,6 +2243,30 @@ function stopGps() {
   }
   gpsWatch = null;
   gpsAnchor = null;
+  gpsWindow = [];
+  gpsLastFix = gpsLastMove = 0;
+}
+
+function gpsMotion() {
+  if (!navigator.geolocation) return "GPS indisponible";
+  if (gpsMessage) return gpsMessage;
+  if (gpsWatch === null) return "GPS désactivé";
+  if (!gpsLastFix) return "Recherche du signal…";
+  if (Date.now() - gpsLastFix > 30000) return "Signal en attente";
+  return gpsLastMove && Date.now() - gpsLastMove < 15000 ? "En mouvement" : "Pas de mouvement détecté";
+}
+
+// Interpole le début du dernier kilomètre au lieu de prendre la vitesse du dernier fix.
+function getGpsPace() {
+  if (gpsWindow.length < 2) return null;
+  const last = gpsWindow.at(-1);
+  const [first, next] = gpsWindow;
+  const traveled = last.meters - first.meters;
+  if (traveled < 100) return null;
+  const meters = Math.min(1000, traveled);
+  const fraction = (traveled - meters) / (next.meters - first.meters);
+  const start = first.timestamp + fraction * (next.timestamp - first.timestamp);
+  return { meters, seconds: (last.timestamp - start) / meters, full: traveled >= 1000 };
 }
 
 function toggleGps() {
@@ -2230,10 +2275,15 @@ function toggleGps() {
   } else if (navigator.geolocation && activeRun?.status === "running") {
     const generation = ++gpsGeneration;
     gpsMessage = "Recherche du signal…";
-    const failed = () => {
+    const failed = (error) => {
       if (generation !== gpsGeneration) return;
-      stopGps();
-      gpsMessage = "GPS indisponible. Distance manuelle.";
+      if (error?.code === 2 || error?.code === 3) {
+        gpsMessage = "Signal en attente";
+        gpsAnchor = null;
+      } else {
+        stopGps();
+        gpsMessage = "GPS indisponible. Distance manuelle.";
+      }
       updateLiveView();
     };
     try {
@@ -2253,33 +2303,51 @@ function toggleGps() {
 function trackDistance({ coords, timestamp }) {
   const { latitude, longitude, accuracy } = coords;
   if (![latitude, longitude, accuracy, timestamp].every(Number.isFinite) ||
-      accuracy > 25 || Math.abs(Date.now() - timestamp) > 10000) {
+      accuracy <= 0 || accuracy > 25 || Math.abs(Date.now() - timestamp) > 10000) {
     gpsMessage = "Signal imprécis. Distance inchangée.";
     return;
   }
   const previous = gpsAnchor;
   const point = { latitude, longitude, accuracy, timestamp };
-  gpsMessage = `GPS actif · précision ± ${Math.round(accuracy)} m`;
-  if (!previous || timestamp - previous.timestamp > 30000) {
+  if (timestamp <= gpsLastFix) return;
+  gpsMessage = "";
+  if (!previous || timestamp - gpsLastFix > 30000) {
     gpsAnchor = point;
+    gpsCourseRebased = false;
+    gpsLastFix = timestamp;
+    gpsLastMove = 0;
+    gpsWindow = [{ meters: activeRun.gpsMeters, timestamp }];
     return;
   }
   const seconds = (timestamp - previous.timestamp) / 1000;
   const east = (longitude - previous.longitude) * Math.cos(latitude * Math.PI / 180);
   const meters = Math.hypot(east, latitude - previous.latitude) * 111195;
-  if (seconds <= 0 || meters < Math.max(6, accuracy, previous.accuracy)) return;
+  if (meters < Math.max(6, accuracy, previous.accuracy)) {
+    gpsLastFix = timestamp;
+    return;
+  }
   if (meters / seconds > 10) {
     gpsMessage = "Signal instable. Distance inchangée.";
     return;
   }
   gpsAnchor = point;
-  activeRun.currentDistanceKm = clampManualDistance(getRunCourse(), activeRun.currentDistanceKm + meters / 1000);
+  gpsLastFix = gpsLastMove = timestamp;
+  activeRun.gpsMeters += meters;
+  gpsWindow.push({ meters: activeRun.gpsMeters, timestamp });
+  while (gpsWindow.length > 2 && gpsWindow[1].meters <= activeRun.gpsMeters - 1000) gpsWindow.shift();
+  const pace = getGpsPace();
+  if (pace?.full) activeRun.gpsLastKmSeconds = pace.seconds;
+  // Un recalage manuel peut tomber entre deux mesures. Ne pas recompter cette portion.
+  if (!gpsCourseRebased) {
+    activeRun.currentDistanceKm = Math.min(getRunCourse().distanceKm, activeRun.currentDistanceKm + meters / 1000);
+  }
+  gpsCourseRebased = false;
   saveActiveRun();
 }
 
 function adjustManualDistance(deltaKm) {
   const course = getRunCourse();
-  gpsAnchor = null;
+  gpsCourseRebased = true;
   if (!activeRun || !course) return;
 
   activeRun.currentDistanceKm = clampManualDistance(
@@ -2303,7 +2371,7 @@ function editManualDistance() {
     return;
   }
 
-  gpsAnchor = null;
+  gpsCourseRebased = true;
   activeRun.currentDistanceKm = clampManualDistance(course, parsed);
   saveActiveRun();
   updateLiveView();
@@ -2311,7 +2379,7 @@ function editManualDistance() {
 
 function snapDistanceToLastCheckpoint() {
   const course = getRunCourse();
-  gpsAnchor = null;
+  gpsCourseRebased = true;
   if (!activeRun || !course) return;
 
   activeRun.currentDistanceKm = getLastValidatedDistance(course, activeRun);
@@ -3187,6 +3255,8 @@ function normalizeActiveRun(run) {
     pausedDuration: Number(run.pausedDuration ?? run.pauseTotalMs ?? 0),
     pauseStartedAt: status === "paused" ? pauseStartedAt : null,
     currentIndex: Number(run.currentIndex) || 0,
+    gpsMeters: Number.isFinite(run.gpsMeters) && run.gpsMeters > 0 ? run.gpsMeters : 0,
+    gpsLastKmSeconds: Number.isFinite(run.gpsLastKmSeconds) && run.gpsLastKmSeconds > 0 ? run.gpsLastKmSeconds : null,
     currentDistanceKm: Number.isFinite(run.currentDistanceKm) ? run.currentDistanceKm : Number(lastHistory?.distanceKm) || 0,
     lastCheckpointIndex: Number.isFinite(run.lastCheckpointIndex) ? run.lastCheckpointIndex : -1,
     history,

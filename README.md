@@ -31,7 +31,9 @@ Par défaut, la distance se recale à chaque passage validé. Dans « Distance e
 
 Sur HTTPS ou localhost, « Activer le GPS » demande l’autorisation du navigateur. L’application additionne les déplacements entre positions suffisamment précises. Elle ne conserve aucune coordonnée dans le stockage et n’envoie pas de tracé. Le dessin reste un schéma, pas une carte géographique.
 
-Le suivi s’arrête en pause, au passage en arrière-plan, à la sortie du live ou en cas d’erreur de localisation. Réactivez-le au retour. Les portions manquées ne sont pas reconstituées.
+En live, le bloc GPS indique les déplacements détectés et la distance enregistrée automatiquement, indépendamment des corrections manuelles. L’allure mesurée apparaît après 100 m de suivi continu. À partir de 1 km, elle porte sur les 1 000 derniers mètres, arrêts compris entre deux déplacements. L’écart en secondes par kilomètre compare cette allure à l’allure moyenne de l’objectif, et non au chrono d’un checkpoint.
+
+Le suivi s’arrête en pause, au passage en arrière-plan ou à la sortie du live. Réactivez-le au retour. Une perte temporaire du signal ne nécessite pas de réactivation. Les portions manquées ne sont pas reconstituées. La distance GPS et la dernière allure mesurée sur un kilomètre complet sont sauvegardées localement ; après une interruption, la nouvelle mesure d’allure repart de zéro.
 
 ## Mode live
 

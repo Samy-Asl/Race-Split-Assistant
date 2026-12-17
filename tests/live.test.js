@@ -192,8 +192,53 @@ test("GPS : bruit, saut et interruption ne rajoutent pas de distance", () => {
   run("position(48.001,5,60000)");
   assert.equal(run("activeRun.currentDistanceKm"), 0);
   run("position(48.0011)");
-  assert.equal(run("loadActiveRun().currentDistanceKm"), 0.011);
+  assert.equal(run("roundKm(loadActiveRun().currentDistanceKm)"), 0.011);
   assert.equal(run("JSON.stringify(loadActiveRun()).includes('48.001')"), false);
   run("togglePause(); position(48.0012)");
-  assert.equal(run("activeRun.currentDistanceKm"), 0.011);
+  assert.equal(run("roundKm(activeRun.currentDistanceKm)"), 0.011);
+});
+
+function gpsSession() {
+  const run = session();
+  run(`
+    navigator.geolocation = {
+      watchPosition(send, fail) { this.send = send; this.fail = fail; return 1; }, clearWatch() {}
+    };
+    function fix(meters, ms = 5000) {
+      now += ms;
+      navigator.geolocation.send({timestamp:now, coords:{latitude:meters/111195, longitude:0, accuracy:4}});
+    }
+    toggleGps(); fix(0);
+  `);
+  return run;
+}
+
+test("allure mesurée sur le dernier kilomètre, indépendante des recalages", () => {
+  const run = gpsSession();
+  run("fix(20)");
+  assert.equal(run("getGpsPace()"), null);
+  assert.equal(run("gpsMotion()"), "En mouvement");
+  run("for (let m = 40; m <= 800; m += 20) fix(m); adjustManualDistance(0.5)");
+  assert.equal(run("Math.round(getGpsPace().seconds)"), 250);
+  run("for (let m = 820; m <= 1200; m += 20) fix(m, 10000); fix(1210, 5000)");
+  // De 210 à 800 m à 250 s/km, puis 410 m à 500 s/km.
+  assert.equal(run("getGpsPace().meters"), 1000);
+  assert.equal(run("Math.round(getGpsPace().seconds)"), 353);
+  assert.equal(run("Math.round(loadActiveRun().gpsMeters)"), 1210);
+  run("passCheckpoint(); togglePause()");
+  assert.equal(run("Math.round(loadActiveRun().gpsLastKmSeconds)"), 353);
+  assert.equal(run("getGpsPace()"), null);
+});
+
+test("arrêt, signal perdu et reprise ne simulent pas de déplacement", () => {
+  const run = gpsSession();
+  run("fix(20); for (let i=0; i<8; i++) fix(20)");
+  assert.equal(run("gpsMotion()"), "Pas de mouvement détecté");
+  run("fix(40); fix(100, 10000)");
+  assert.equal(run("Math.round(getGpsPace().seconds)"), 600);
+  run("navigator.geolocation.fail({code:3}); fix(800, 60000)");
+  assert.equal(run("Math.round(activeRun.gpsMeters)"), 100);
+  assert.equal(run("getGpsPace()"), null);
+  run("fix(820)");
+  assert.equal(run("Math.round(loadActiveRun().gpsMeters)"), 120);
 });

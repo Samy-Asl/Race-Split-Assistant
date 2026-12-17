@@ -1,6 +1,6 @@
 "use strict";
 
-const CACHE_NAME = "race-split-assistant-v7";
+const CACHE_NAME = "race-split-assistant-v8";
 const ASSETS = [
   "./",
   "./index.html",

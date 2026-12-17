@@ -1714,10 +1714,15 @@ textarea {
   font-size: .9rem;
   font-weight: 600;
 }
-.gps-controls { margin-top: 14px; }
+.gps-controls { padding: 12px 14px; border: 1px solid var(--border, #dadeda); border-radius: 8px; background: #f8faf8; }
+.gps-controls .race-row { flex-wrap: wrap; gap: 6px 12px; }
+.gps-controls .button { min-height: 44px; }
+.gps-moving #gps-status { color: #186443; }
+.gps-moving #gps-status::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #30945d; margin-right: 7px; }
+.gps-metrics:not([hidden]) { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 9px; border-top: 1px solid #dadeda; }
+.gps-metrics b { display: block; font-size: 1.2rem; font-variant-numeric: tabular-nums; }
 .gps-controls small { display: block; color: var(--muted); margin-top: 6px; }
 .gps-controls button[aria-pressed="true"] { background: var(--primary); color: white; }
-.gps-controls p { margin: 6px 0; }
 .distance-actions .button { padding: 10px 4px; }
 .button.reset-live { color: #9e2831; }
 .wake-note { margin: 6px 0; font-size: .88rem; text-align: center; }
