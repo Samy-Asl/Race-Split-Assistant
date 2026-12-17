@@ -2,6 +2,10 @@
 
 const STORAGE_KEY = "raceSplitAssistant.courses.v1";
 const ACTIVE_KEY = "raceSplitAssistant.activeRun.v1";
+const AUT_2026_ID = "aut-2026-2h";
+const AUT_2026_NAME = "AUT 2026 — Objectif 2h";
+const ALGER_HALF_2026_ID = "semi-alger-2026-2h20";
+const ALGER_HALF_2026_NAME = "Semi d’Alger 2026 · Objectif 2 h 20";
 
 // Listes de référence utilisées par les formulaires et les imports JSON.
 const zoneTypes = [
@@ -28,11 +32,27 @@ const strategies = [
 
 const courseTypes = ["Route", "Trail", "Urban Trail", "Entraînement", "Autre"];
 
+const checkpointColors = [
+  { key: "green", label: "Ravito / validé", value: "#1f8a4c" },
+  { key: "orange", label: "Difficulté", value: "#d97818" },
+  { key: "red", label: "Zone très dure", value: "#c8564f" },
+  { key: "violet", label: "Stratégique", value: "#6d46a0" },
+  { key: "cyan", label: "Relance", value: "#087f8c" },
+  { key: "blue", label: "Repère", value: "#2563a8" },
+  { key: "gold", label: "Finish", value: "#b88a12" },
+  { key: "gray", label: "Neutre", value: "#727272" }
+];
+
+const DEFAULT_CHECKPOINT_COLOR = "#087f8c";
+
 let courses = [];
 let activeRun = null;
 let liveTick = null;
 let wakeLock = null;
-let lastMessage = "";
+let gpsWatch = null;
+let gpsAnchor = null;
+let gpsMessage = "";
+let gpsGeneration = 0;
 let deferredInstallPrompt = null;
 let serviceWorkerRegistration = null;
 let waitingServiceWorker = null;
@@ -59,12 +79,17 @@ window.addEventListener("beforeunload", (event) => {
   event.returnValue = "";
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && location.hash === "#live") {
+  if (document.hidden) {
+    stopGps();
+  } else if (location.hash === "#live") {
+    updateLiveView();
     requestWakeLock();
   }
 });
+window.addEventListener("pagehide", () => stopGps());
 
 function init() {
+  if ("scrollRestoration" in history) history.scrollRestoration = "manual";
   courses = loadCourses();
   activeRun = loadActiveRun();
 
@@ -194,7 +219,12 @@ function releaseWakeLock() {
 function renderRoute() {
   stopLiveTick();
   releaseWakeLock();
-  lastMessage = "";
+  stopGps();
+  document.body.classList.toggle("is-live", location.hash === "#live");
+  document.querySelector(".app-header [data-route='#home']").hidden = (location.hash || "#home") === "#home";
+  const activeButton = document.querySelector("[data-action='open-active']");
+  activeButton.hidden = !activeRun || activeRun.status === "finished" || location.hash === "#live";
+  activeButton.textContent = "Reprendre";
   app.className = "app-shell";
 
   // Routage volontairement simple : chaque écran est rendu depuis le hash.
@@ -227,7 +257,14 @@ function renderRoute() {
     renderHome(mode);
   }
 
+  resetScrollToTop();
   app.focus({ preventScroll: true });
+}
+
+function resetScrollToTop() {
+  window.requestAnimationFrame(() => {
+    window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+  });
 }
 
 function setTitle(title) {
@@ -239,51 +276,78 @@ function renderHome() {
   setTitle("Accueil");
 
   const hasCourses = courses.length > 0;
+  const aut = findAut2026TwoHours();
+  const semi = findAlgerHalf2026();
+  const otherCount = courses.filter(course => course !== aut && course !== semi).length;
 
   app.innerHTML = `
     <section class="stack home-screen">
-      <div class="home-hero app-hero">
-        <div class="hero-brand">
-          <img class="app-logo large" src="assets/logo.png" alt="Race Split Assistant">
-          <div>
-            <p class="section-kicker">Sans GPS · Offline · Mobile-first</p>
-            <h2>Prépare ta stratégie de course</h2>
-          </div>
-        </div>
-        <p>Crée ta course, dessine ton parcours et organise tes temps de passage avant le départ.</p>
-        <div class="actions hero-actions">
-          <button class="button" type="button" data-route="#course/new">${hasCourses ? "Nouvelle course" : "Créer une course"}</button>
-        </div>
-      </div>
-      ${renderHomeSteps()}
       ${activeRun && activeRun.status !== "finished" ? `
-        <div class="notice">
-          Une course est en cours. Le chrono est sauvegardé localement.
+        <section class="active-banner">
+          <p class="section-kicker">${activeRun.status === "paused" ? "En pause" : "En course"}</p>
+          <h2>${escapeHtml(getRunCourse()?.name)}</h2>
           <button class="button success" type="button" data-route="#live">Reprendre le live</button>
+        </section>
+      ` : ""}
+      ${aut && semi ? "" : `
+        <div class="actions two">
+          ${aut ? "" : `<button class="button secondary" type="button" data-action="add-aut">Ajouter l’AUT 2026 · 2 h</button>`}
+          ${semi ? "" : `<button class="button secondary" type="button" data-action="add-alger-half">Ajouter le Semi d’Alger 2026 · 2 h 20</button>`}
         </div>
+      `}
+      ${hasCourses ? `
+        <section class="course-section">
+          <div class="section-title">
+            <h2>Tes courses</h2>
+            <button class="button compact" type="button" data-route="#course/new">Nouvelle course</button>
+          </div>
+          <div class="course-grid">${courses.map(renderCourseCard).join("")}</div>
+        </section>
+      ` : `
+        <div class="home-hero">
+          <div class="hero-brand">
+            <img class="app-logo large" src="assets/logo.png" alt="">
+            <div>
+              <p class="section-kicker">Course à pied · GPS facultatif</p>
+              <h2>Prépare ta stratégie de course</h2>
+            </div>
+          </div>
+          <p>De ton premier repère à la ligne d’arrivée, suis tes temps de passage et ton objectif chrono.</p>
+          <button class="button" type="button" data-route="#course/new">Créer ma première course</button>
+        </div>
+        ${renderHomeSteps()}
+      `}
+      ${otherCount ? `
+        <details class="course-options">
+          <summary>Ranger mes courses</summary>
+          <button class="button danger" type="button" data-action="keep-alger-plans">Garder seulement l’AUT 2 h et le Semi 2 h 20</button>
+        </details>
       ` : ""}
       ${renderInstallCard()}
-      <section class="course-section">
-        <div class="section-title">
-          <div>
-            <p class="section-kicker">Stratégies</p>
-            <h2>${hasCourses ? "Tes courses" : "Aucune course pour le moment"}</h2>
-          </div>
-          ${hasCourses ? `<button class="button compact" type="button" data-route="#course/new">Nouvelle course</button>` : ""}
-        </div>
-        ${hasCourses ? `
-          <div class="course-grid">${courses.map(renderCourseCard).join("")}</div>
-        ` : `
-          <div class="empty-state compact-empty">
-            <h2>Commence par créer ta première course.</h2>
-            <p>Tu pourras ensuite dessiner le parcours, préparer tes temps de passage et lancer le mode live le jour J.</p>
-            <button class="button" type="button" data-route="#course/new">Créer ma première course</button>
-          </div>
-        `}
-      </section>
     </section>
   `;
 
+  app.querySelector("[data-action='add-aut']")?.addEventListener("click", () => {
+    const course = addAut2026TwoHours();
+    location.hash = `#summary/${course.id}`;
+    showToast("AUT 2026 ajouté à tes courses", "success");
+  });
+  app.querySelector("[data-action='add-alger-half']")?.addEventListener("click", () => {
+    const course = addAlgerHalf2026();
+    location.hash = `#summary/${course.id}`;
+    showToast("Semi d’Alger ajouté à tes courses", "success");
+  });
+  app.querySelector("[data-action='keep-alger-plans']")?.addEventListener("click", () => {
+    confirmDialog(`Supprimer les ${otherCount} autre${otherCount > 1 ? "s courses enregistrées" : " course enregistrée"} sur cet appareil ? Seuls l’AUT 2026 (2 h) et le Semi d’Alger (2 h 20) seront conservés ou ajoutés s’ils manquent.`, () => {
+      if (!keepAlgerRacePlans()) {
+        showModal("Une autre course est en cours. Termine-la ou abandonne-la avant de ranger la liste.");
+        return;
+      }
+      renderHome();
+      resetScrollToTop();
+      showToast("Les deux courses sont prêtes", "success");
+    });
+  });
   const exportButton = app.querySelector("[data-action='export']");
   if (exportButton) exportButton.addEventListener("click", exportCourses);
   const importInput = app.querySelector("#import-json");
@@ -306,8 +370,96 @@ function renderHome() {
   });
 
   app.querySelectorAll("[data-action='quick-start']").forEach((button) => {
-    button.addEventListener("click", () => startRun(button.dataset.id));
+    button.addEventListener("click", () => {
+      const course = findCourse(button.dataset.id);
+      confirmDialog(`Lancer le chrono de « ${course.name} » ?`, () => startRun(course.id), true, "Démarrer");
+    });
   });
+}
+
+function findAut2026TwoHours() {
+  return courses.find(course => course.targetSeconds === 7200 &&
+    (course.id === AUT_2026_ID || /\baut\s+2026\b/i.test(course.name)));
+}
+
+function addAut2026TwoHours() {
+  const existing = findAut2026TwoHours();
+  if (existing) return existing;
+
+  const checkpoints = [
+    ["Départ", 0, 0, "Départ", "Course continue", "Départ calme. Ne gaspille pas d’énergie.", 0],
+    ["Ravito 1", 4.3, 1515, "Ravito", "Course continue", "Eau rapide. Ne t’éternise pas.", 15],
+    ["Ravito 2", 6.7, 2445, "Ravito", "Marche rapide autorisée", "Bois vite. Garde du jus pour la partie difficile.", 15],
+    ["Ravito 3", 10, 3810, "Zone difficile", "Marche rapide autorisée", "Zone clé. Marche active dans les grosses montées.", 30],
+    ["Ravito 4", 12.5, 4680, "Relance", "Descente contrôlée", "Relance progressive. Protège les jambes en descente.", 15],
+    ["Ravito 5", 15.8, 5820, "Ravito", "Relance progressive", "Dernier vrai ravito. Bois, mais reste concentré.", 30],
+    ["Ravito 6", 18.5, 6795, "Finish", "Finish au mental", "Une gorgée maximum. Tu repars directement.", 10],
+    ["Arrivée", 19.7, 7200, "Finish", "Finish au mental", "Dernier bloc. Continue jusqu’à la ligne.", 0]
+  ].map(([name, distanceKm, targetSeconds, zoneType, strategy, advice, aidSeconds]) => ({
+    name, distanceKm, targetSeconds, zoneType, strategy, advice, aidSeconds
+  }));
+  const course = normalizeCourse({
+    id: findCourse(AUT_2026_ID) ? uid() : AUT_2026_ID,
+    name: AUT_2026_NAME,
+    distanceKm: 19.7,
+    targetSeconds: 7200,
+    type: "Urban Trail",
+    notes: "Marina des Sablettes → Maqam Echahid. Course sans GPS, gestion manuelle aux ravitos et checkpoints.",
+    checkpoints
+  });
+  courses.unshift(course);
+  saveCourses();
+  return course;
+}
+
+function keepAlgerRacePlans() {
+  const keptIds = [findAut2026TwoHours()?.id, findAlgerHalf2026()?.id];
+  if (activeRun && !keptIds.includes(activeRun.courseId)) {
+    if (activeRun.status !== "finished") return false;
+    // Conserver le bilan même si le plan associé quitte la liste.
+    getRunCourse();
+    saveActiveRun();
+  }
+  const aut = addAut2026TwoHours();
+  const semi = addAlgerHalf2026();
+  courses = [semi, aut];
+  saveCourses();
+  return true;
+}
+
+function findAlgerHalf2026() {
+  return courses.find(course => course.id === ALGER_HALF_2026_ID || course.name === ALGER_HALF_2026_NAME);
+}
+
+function addAlgerHalf2026() {
+  const existing = findAlgerHalf2026();
+  if (existing) return existing;
+
+  // Temps cumulés depuis le franchissement de la ligne, ravitaillements inclus.
+  const checkpoints = [
+    ["Départ", 0, 0, "Départ", "Déclenche le chrono quand tu franchis la ligne, pas au coup de départ."],
+    ["Place des Exilés", 4.5, 1810, "Ravito", "Eau. Départ calme : laisse le rythme s’installer."],
+    ["Stade Ferhani", 10, 4005, "Ravito", "Liquide et solide. Reste régulier, même si tu te sens encore frais."],
+    ["Parking ETUSA", 15, 6000, "Ravito", "Évalue tes jambes : il reste environ 40 minutes."],
+    ["Jardin d’Essai", 17.5, 6990, "Ravito", "Eau. Encore 3,6 km : maintiens ton allure et relance doucement si tu es bien."],
+    ["Rue Mohamed Belkacemi", 20, 7965, "Relance", "Point médical, pas un ravito. Il reste 1,1 km : augmente l’effort progressivement."],
+    ["Arrivée · Sablettes, Marina", 21.0975, 8400, "Finish", "Garde le chrono en marche jusqu’à la ligne, puis valide l’arrivée."]
+  ].map(([name, distanceKm, targetSeconds, zoneType, advice]) => ({
+    name, distanceKm, targetSeconds, zoneType, advice, strategy: "Course continue"
+  }));
+
+  const course = normalizeCourse({
+    id: ALGER_HALF_2026_ID,
+    name: ALGER_HALF_2026_NAME,
+    distanceKm: 21.0975,
+    targetSeconds: 8400,
+    type: "Route",
+    notes: "Guide transmis : départ vendredi 18 décembre à 8 h 30. Fermeture des sas à 8 h 25 ; dernière navette à 7 h 30 ; pas de consigne. Sas 5 (Endurance), à vérifier sur le dossard. Meneurs : 2 h 15 et 2 h 30, aucun à 2 h 20. Les chronos incluent les ravitos : ne mets pas en pause. Profil de dénivelé non confirmé.",
+    checkpoints
+  });
+  courses.unshift(course);
+  saveCourses();
+  return course;
 }
 
 function renderHomeSteps() {
@@ -454,7 +606,7 @@ async function installApp() {
 }
 
 function renderResumeRun() {
-  const course = activeRun ? findCourse(activeRun.courseId) : null;
+  const course = getRunCourse();
   if (!activeRun || !course || activeRun.status === "finished") {
     return navigateHome();
   }
@@ -469,7 +621,7 @@ function renderResumeRun() {
         <h2>Course en cours détectée</h2>
         <div class="meta-grid">
           <div class="metric"><span>Course</span><strong>${escapeHtml(course.name)}</strong></div>
-          <div class="metric"><span>Temps écoulé</span><strong>${formatTime(getElapsedSeconds(activeRun))}</strong></div>
+          <div class="metric"><span>${activeRun.status === "paused" ? "En pause" : "Temps écoulé"}</span><strong id="resume-clock">${formatTime(getElapsedSeconds(activeRun))}</strong></div>
           <div class="metric"><span>Checkpoint à valider</span><strong>${current ? escapeHtml(current.name) : "Arrivée passée"}</strong></div>
           <div class="metric"><span>Déjà validés</span><strong>${activeRun.history.length}</strong></div>
           <div class="metric"><span>Distance estimée</span><strong>${formatKm(activeRun.currentDistanceKm || 0)}</strong></div>
@@ -483,6 +635,10 @@ function renderResumeRun() {
     </section>
   `;
 
+  liveTick = window.setInterval(() => {
+    const clock = app.querySelector("#resume-clock");
+    if (clock && activeRun) clock.textContent = formatTime(getElapsedSeconds(activeRun));
+  }, 1000);
   app.querySelector("[data-action='abandon-run']").addEventListener("click", () => {
     confirmDialog("Abandonner la course active ? Les courses sauvegardées ne seront pas supprimées.", () => {
       activeRun = null;
@@ -493,41 +649,45 @@ function renderResumeRun() {
 }
 
 function renderCourseCard(course) {
-  const status = getCourseRunStatus(course.id);
   const routeStatus = getRouteDesignStatus(course);
   const splitStatus = getSplitPreparationStatus(course);
-  const routeButtonLabel = routeStatus.ready ? "Modifier le parcours" : "Dessiner";
-  const completion = getCourseCompletion(course);
-
+  const sessionActive = activeRun && activeRun.status !== "finished";
+  const route = course.routeDesign;
+  const id = escapeAttr(course.id);
   return `
-    <article class="card course-card ${completion.readyForLive ? "is-ready" : ""}">
+    <article class="card course-card ${splitStatus.ready ? "is-ready" : ""}">
       <div class="card-header">
         <div>
+          <p class="section-kicker">${escapeHtml(course.type)}</p>
           <h2>${escapeHtml(course.name)}</h2>
-          <div class="tag-row">
-            <span class="tag">${escapeHtml(course.type)}</span>
-            <span class="tag ${routeStatus.className}">${routeStatus.label}</span>
-            <span class="tag ${splitStatus.className}">${splitStatus.label}</span>
-            ${status ? `<span class="tag ${status.className}">${status.label}</span>` : ""}
-          </div>
+          <strong>${formatKm(course.distanceKm)} · ${formatTime(course.targetSeconds)}</strong>
         </div>
+        ${routeStatus.ready ? `
+          <svg class="course-sketch" viewBox="-4 -4 108 108" role="img" aria-label="Aperçu du parcours">
+            ${route.segments.map(segment => renderRouteSegmentSvg(route, segment)).join("")}
+            <circle cx="${route.points[0].x}" cy="${route.points[0].y}" r="6" fill="var(--green)"/>
+          </svg>
+        ` : ""}
       </div>
-      <div class="course-progress" aria-label="Progression de préparation">
-        <span style="width: ${completion.percent}%"></span>
-      </div>
-      <div class="meta-grid">
-        <div class="metric"><span>Distance</span><strong>${formatKm(course.distanceKm)}</strong></div>
-        <div class="metric"><span>Objectif</span><strong>${formatTime(course.targetSeconds)}</strong></div>
-        <div class="metric"><span>Temps de passage</span><strong>${course.checkpoints.length}</strong></div>
-      </div>
-      <div class="actions two course-actions">
-        <button class="button" type="button" data-action="view-course" data-id="${course.id}">Ouvrir</button>
-        <button class="button secondary" type="button" data-route="#route/${course.id}">${routeButtonLabel}</button>
+      <div class="tag-row">
+        <span class="tag ${routeStatus.className}">${routeStatus.label}</span>
+        <span class="tag ${splitStatus.className}">${splitStatus.ready ? `${course.checkpoints.length} passage${course.checkpoints.length > 1 ? "s" : ""}` : "Temps à préparer"}</span>
       </div>
       <div class="actions two course-actions">
-        <button class="button ghost" type="button" data-action="duplicate-course" data-id="${course.id}">Dupliquer</button>
-        <button class="button danger" type="button" data-action="delete-course" data-id="${course.id}">Supprimer</button>
+        <button class="button" type="button" data-action="view-course" data-id="${id}">Ouvrir</button>
+        ${splitStatus.ready && !sessionActive
+          ? `<button class="button success" type="button" data-action="quick-start" data-id="${id}">Lancer le live</button>`
+          : `<button class="button secondary" type="button" data-route="#splits/${id}">Temps de passage</button>`}
       </div>
+      ${activeRun?.courseId === course.id && activeRun.status === "finished" ? `<button class="button secondary" type="button" data-route="#report/${activeRun.id}">Voir le dernier bilan</button>` : ""}
+      <details class="course-options">
+        <summary>Parcours et options</summary>
+        <button class="button secondary" type="button" data-route="#route/${id}">${routeStatus.ready ? "Modifier" : "Dessiner"} le parcours</button>
+        <div class="actions two">
+          <button class="button ghost" type="button" data-action="duplicate-course" data-id="${id}">Dupliquer</button>
+          <button class="button danger" type="button" data-action="delete-course" data-id="${id}" ${sessionActive && activeRun.courseId === course.id ? "disabled" : ""}>Supprimer</button>
+        </div>
+      </details>
     </article>
   `;
 }
@@ -548,22 +708,17 @@ function getRouteDesignStatus(course) {
   const routeDesign = normalizeRouteDesign(course.routeDesign);
   const ready = routeDesign.points.length >= 2 && routeDesign.segments.length >= 1;
   return ready
-    ? { ready, label: "Parcours prêt", className: "status-good" }
-    : { ready, label: "Parcours à dessiner", className: "status-neutral" };
+    ? { ready, label: "Parcours rempli", className: "status-good" }
+    : { ready, label: "Parcours à remplir", className: "status-warning" };
 }
 
 function getSplitPreparationStatus(course) {
   return course.checkpoints.length
-    ? { ready: true, label: "Temps de passage prêts", className: "status-good" }
-    : { ready: false, label: "Temps de passage à préparer", className: "status-warning" };
+    ? { ready: true, label: "Temps de passage remplis", className: "status-good" }
+    : { ready: false, label: "Temps de passage à remplir", className: "status-warning" };
 }
 
-function getCourseRunStatus(courseId) {
-  if (!activeRun || activeRun.courseId !== courseId) return null;
-  if (activeRun.status === "paused") return { label: "En pause", className: "status-warning" };
-  if (activeRun.status === "finished") return { label: "Terminé", className: "status-good" };
-  return { label: "En cours", className: "status-good" };
-}
+
 
 function renderCourseForm(courseId = null) {
   const editing = Boolean(courseId);
@@ -583,7 +738,7 @@ function renderCourseForm(courseId = null) {
         <div class="form-intro">
           <p class="section-kicker">${editing ? "Modifier" : "Assistant"}</p>
           <h2>${editing ? "Ajuster la course" : "Créer une course en 4 étapes"}</h2>
-          <p>${editing ? "Modifie les informations principales sans toucher aux parcours ou temps de passage déjà préparés." : "Renseigne l’essentiel, puis choisis si tu veux dessiner le parcours maintenant ou plus tard."}</p>
+          <p>${editing ? "Modifie les informations principales sans toucher aux parcours ou temps de passage déjà préparés." : "Renseigne l’essentiel, puis choisis les sections que tu veux remplir tout de suite."}</p>
         </div>
         <div class="form-section section-course">
           <div>
@@ -637,14 +792,14 @@ function renderCourseForm(courseId = null) {
               <label class="choice-card">
                 <input type="radio" name="routeTiming" value="later" checked>
                 <span>
-                  <strong>Plus tard</strong>
-                  <small>Créer la course maintenant et dessiner le parcours ensuite.</small>
+                  <strong>Parcours à remplir</strong>
+                  <small>Créer la course et remplir le parcours depuis le tableau de bord.</small>
                 </span>
               </label>
               <label class="choice-card">
                 <input type="radio" name="routeTiming" value="now">
                 <span>
-                  <strong>Maintenant</strong>
+                  <strong>Remplir le parcours</strong>
                   <small>Créer la course puis ouvrir directement l’éditeur de parcours.</small>
                 </span>
               </label>
@@ -660,14 +815,14 @@ function renderCourseForm(courseId = null) {
               <label class="choice-card choice-card-splits">
                 <input type="radio" name="splitTiming" value="later" checked>
                 <span>
-                  <strong>Préparer plus tard</strong>
-                  <small>Créer la course puis revenir aux temps de passage depuis le tableau de bord.</small>
+                  <strong>Temps à remplir</strong>
+                  <small>Créer la course et remplir les temps de passage depuis le tableau de bord.</small>
                 </span>
               </label>
               <label class="choice-card choice-card-splits">
                 <input type="radio" name="splitTiming" value="now">
                 <span>
-                  <strong>Préparer maintenant</strong>
+                  <strong>Remplir les temps</strong>
                   <small>Créer la course puis ouvrir directement l’interface des temps de passage.</small>
                 </span>
               </label>
@@ -833,8 +988,47 @@ function getCheckpointPlanState(course) {
     coveredDistance,
     remainingDistance: Math.max(0, course.distanceKm - coveredDistance),
     plannedSeconds,
-    remainingSeconds: course.targetSeconds - plannedSeconds
+    remainingSeconds: course.targetSeconds - plannedSeconds,
+    plannedPace: coveredDistance > 0 && plannedSeconds > 0 ? plannedSeconds / coveredDistance : null
   };
+}
+
+function getStoredSegmentSeconds(course, checkpoint) {
+  const ordered = [...course.checkpoints].sort(sortByDistance);
+  const index = ordered.findIndex((item) => item.id === checkpoint.id);
+  const previous = index > 0 ? ordered[index - 1] : null;
+  return Math.max(0, checkpoint.targetSeconds - (previous ? previous.targetSeconds : 0));
+}
+
+function normalizeCheckpointColor(value) {
+  const raw = String(value || "").trim();
+  const palette = checkpointColors.find((color) => color.value.toLowerCase() === raw.toLowerCase() || color.key === raw);
+  if (palette) return palette.value;
+  if (/^#[0-9a-f]{6}$/i.test(raw)) return raw;
+  return DEFAULT_CHECKPOINT_COLOR;
+}
+
+function getDefaultCheckpointColor(checkpoint = {}) {
+  if (checkpoint.color) return normalizeCheckpointColor(checkpoint.color);
+  if (checkpoint.zoneType === "Ravito") return "#1f8a4c";
+  if (checkpoint.zoneType === "Montée" || checkpoint.zoneType === "Zone difficile") return "#d97818";
+  if (checkpoint.zoneType === "Finish") return "#b88a12";
+  if (checkpoint.zoneType === "Relance") return "#087f8c";
+  if (checkpoint.zoneType === "Départ") return "#727272";
+  return DEFAULT_CHECKPOINT_COLOR;
+}
+
+function checkpointColorStyle(color) {
+  const safeColor = normalizeCheckpointColor(color);
+  return `--checkpoint-color: ${safeColor}; --checkpoint-soft: ${hexToRgba(safeColor, 0.1)}; --checkpoint-glow: ${hexToRgba(safeColor, 0.22)}`;
+}
+
+function hexToRgba(hex, alpha) {
+  const safe = normalizeCheckpointColor(hex).replace("#", "");
+  const red = parseInt(safe.slice(0, 2), 16);
+  const green = parseInt(safe.slice(2, 4), 16);
+  const blue = parseInt(safe.slice(4, 6), 16);
+  return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
 }
 
 function renderCheckpointPlanningContext(course) {
@@ -856,6 +1050,7 @@ function renderCheckpointPlanningContext(course) {
         <div class="metric"><span>Temps planifié</span><strong>${formatTime(state.plannedSeconds)}</strong></div>
         <div class="metric"><span>Temps restant</span><strong>${formatSignedRemaining(state.remainingSeconds)}</strong></div>
         <div class="metric"><span>Checkpoints créés</span><strong>${course.checkpoints.length}</strong></div>
+        <div class="metric"><span>Allure planifiée</span><strong>${formatPace(state.plannedPace)}</strong></div>
       </div>
       ${state.remainingDistance > 0.01 ? `<p class="context-hint">Il reste encore ${formatKm(state.remainingDistance)} à planifier.</p>` : `<p class="context-hint is-complete">La distance de course est couverte par tes checkpoints.</p>`}
     </section>
@@ -874,7 +1069,21 @@ function renderCheckpointProgressBars(course) {
       </div>
       ${renderPlanBar("Distance", "0 km", formatKm(course.distanceKm), ordered, (checkpoint) => checkpoint.distanceKm / course.distanceKm)}
       ${renderPlanBar("Temps", "00:00:00", formatTime(course.targetSeconds), ordered, (checkpoint) => checkpoint.targetSeconds / course.targetSeconds)}
+      ${renderCheckpointColorLegend(ordered)}
     </section>
+  `;
+}
+
+function renderCheckpointColorLegend(checkpoints) {
+  if (!checkpoints.length) return "";
+  return `
+    <div class="color-legend">
+      ${checkpoints.map((checkpoint, index) => `
+        <span style="--checkpoint-color: ${normalizeCheckpointColor(checkpoint.color)}">
+          <i></i>${index + 1}. ${escapeHtml(checkpoint.name)}
+        </span>
+      `).join("")}
+    </div>
   `;
 }
 
@@ -888,7 +1097,9 @@ function renderPlanBar(label, startLabel, endLabel, checkpoints, getRatio) {
       <div class="plan-bar-track">
         ${checkpoints.map((checkpoint, index) => {
           const left = clampPercent(getRatio(checkpoint) * 100);
-          return `<span class="plan-marker" style="left: ${left}%" title="${escapeAttr(`${index + 1}. ${checkpoint.name}`)}"></span>`;
+          const split = calculateSplit(checkpoints[index - 1] || null, checkpoint);
+          const title = `${index + 1}. ${checkpoint.name} · ${formatKm(checkpoint.distanceKm)} · cumul ${formatTime(checkpoint.targetSeconds)} · segment ${formatTime(split.seconds)}`;
+          return `<span class="plan-marker" style="left: ${left}%; --checkpoint-color: ${normalizeCheckpointColor(checkpoint.color)}" title="${escapeAttr(title)}"></span>`;
         }).join("")}
       </div>
     </div>
@@ -917,6 +1128,7 @@ function renderCheckpointPlanSummary(course) {
 }
 
 function renderCheckpointForm(course, checkpoint = null) {
+  const initialSegmentSeconds = checkpoint ? getStoredSegmentSeconds(course, checkpoint) : 0;
   const item = checkpoint || {
     id: "",
     name: "",
@@ -935,7 +1147,7 @@ function renderCheckpointForm(course, checkpoint = null) {
       <div class="form-intro split-form-intro">
         <p class="section-kicker">${checkpoint ? "Modification" : "Nouveau point"}</p>
         <h2>${checkpoint ? "Modifier ce temps de passage" : "Ajouter un temps de passage"}</h2>
-        <p>La distance correspond à la position du point depuis le départ. Le temps cible correspond au chrono que tu veux afficher en arrivant à ce point.</p>
+        <p>La distance correspond à la position du point depuis le départ. Le temps de segment correspond à la durée prévue depuis le checkpoint précédent.</p>
       </div>
       <div class="grid two">
         <div class="field">
@@ -950,12 +1162,17 @@ function renderCheckpointForm(course, checkpoint = null) {
       </div>
       <div class="form-section compact">
         <div>
-          <h3>Temps cible à ce point</h3>
-          <p class="muted-text">Chrono prévu à ce point de passage.</p>
+          <h3>Temps prévu pour ce segment</h3>
+          <p class="muted-text">Durée prévue depuis le checkpoint précédent jusqu’à ce point.</p>
         </div>
-        ${renderDurationPicker("checkpointTarget", item.targetSeconds, "Temps cible")}
+        ${renderDurationPicker("segmentDuration", initialSegmentSeconds, "Temps segment")}
       </div>
       <div class="checkpoint-preview" id="checkpoint-preview"></div>
+      <div class="field">
+        <label>Couleur du checkpoint</label>
+        ${renderCheckpointColorPicker(item.color || getDefaultCheckpointColor(item))}
+        <small>Cette couleur sert de repère dans la carte, les badges et les barres de progression.</small>
+      </div>
       <div class="grid two">
         <div class="field">
           <label for="zoneType">Type de zone</label>
@@ -998,16 +1215,20 @@ function saveCheckpointFromForm(courseId) {
   const checkpointId = String(formData.get("checkpointId") || "");
   const name = String(formData.get("checkpointName") || "").trim();
   const distanceKm = parseDecimal(formData.get("checkpointDistance"));
-  const targetSeconds = readDurationFromForm(formData, "checkpointTarget");
+  const segmentSeconds = readDurationFromForm(formData, "segmentDuration");
   const zoneType = String(formData.get("zoneType") || "Autre");
   const strategy = String(formData.get("strategy") || "Libre");
   const advice = String(formData.get("advice") || "").trim();
   const aidSeconds = Math.max(0, Math.round(parseDecimal(formData.get("aidSeconds")) || 0));
+  const color = normalizeCheckpointColor(formData.get("checkpointColor"));
+  const previous = getPreviousCheckpointForDraft(course, { checkpointId, distanceKm });
+  const previousSeconds = previous ? previous.targetSeconds : 0;
+  const targetSeconds = Number.isFinite(segmentSeconds) ? previousSeconds + segmentSeconds : null;
 
   const errors = [];
   if (!name) errors.push("Le nom du temps de passage est obligatoire.");
   if (!Number.isFinite(distanceKm) || distanceKm < 0) errors.push("La distance doit être valide.");
-  if (targetSeconds === null) errors.push("Le temps cible doit être valide.");
+  if (segmentSeconds === null) errors.push("Le temps du segment doit être valide.");
   if (distanceKm > course.distanceKm + 0.001) errors.push("La distance ne doit pas dépasser la distance totale.");
 
   const candidate = {
@@ -1018,10 +1239,11 @@ function saveCheckpointFromForm(courseId) {
     zoneType,
     strategy,
     advice,
-    aidSeconds
+    aidSeconds,
+    color
   };
 
-  const draftMessages = getCheckpointDraftMessages(course, { checkpointId, distanceKm, targetSeconds });
+  const draftMessages = getCheckpointDraftMessages(course, { checkpointId, distanceKm, segmentSeconds, targetSeconds });
   draftMessages
     .filter((message) => message.level === "danger")
     .forEach((message) => errors.push(message.text));
@@ -1068,7 +1290,7 @@ function showCheckpointForm(course, checkpointId = null) {
   });
   card.querySelector("[data-action='clear-checkpoint']").addEventListener("click", () => hideCheckpointForm(course.id));
   card.querySelector("#zoneType").addEventListener("change", toggleAidField);
-  bindDurationPicker("checkpointTarget", "Temps cible");
+  bindDurationPicker("segmentDuration", "Temps segment");
   bindCheckpointPreview(course);
   toggleAidField();
   card.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1081,6 +1303,21 @@ function hideCheckpointForm(courseId) {
 
   card.classList.add("is-hidden");
   card.innerHTML = "";
+}
+
+function renderCheckpointColorPicker(selectedColor) {
+  const selected = normalizeCheckpointColor(selectedColor);
+  return `
+    <div class="color-palette" role="radiogroup" aria-label="Couleur du checkpoint">
+      ${checkpointColors.map((color) => `
+        <label class="color-choice ${color.value === selected ? "is-selected" : ""}" style="--checkpoint-color: ${color.value}">
+          <input type="radio" name="checkpointColor" value="${escapeAttr(color.value)}" ${color.value === selected ? "checked" : ""}>
+          <span></span>
+          <strong>${escapeHtml(color.label)}</strong>
+        </label>
+      `).join("")}
+    </div>
+  `;
 }
 
 function bindCheckpointPreview(course) {
@@ -1096,6 +1333,12 @@ function bindCheckpointPreview(course) {
     field.addEventListener("input", update);
     field.addEventListener("change", update);
   });
+  form.querySelectorAll(".color-choice input").forEach((input) => {
+    input.addEventListener("change", () => {
+      form.querySelectorAll(".color-choice").forEach((choice) => choice.classList.toggle("is-selected", choice.querySelector("input").checked));
+      update();
+    });
+  });
   update();
 }
 
@@ -1104,7 +1347,8 @@ function readCheckpointDraft(form) {
   return {
     checkpointId: String(formData.get("checkpointId") || ""),
     distanceKm: parseDecimal(formData.get("checkpointDistance")),
-    targetSeconds: readDurationFromForm(formData, "checkpointTarget")
+    segmentSeconds: readDurationFromForm(formData, "segmentDuration"),
+    color: normalizeCheckpointColor(formData.get("checkpointColor"))
   };
 }
 
@@ -1113,11 +1357,15 @@ function renderCheckpointPreview(course, draft) {
   const previousDistance = previous ? previous.distanceKm : 0;
   const previousSeconds = previous ? previous.targetSeconds : 0;
   const hasDistance = Number.isFinite(draft.distanceKm);
-  const hasTime = Number.isFinite(draft.targetSeconds);
+  const hasTime = Number.isFinite(draft.segmentSeconds);
   const segmentDistance = hasDistance ? draft.distanceKm - previousDistance : null;
-  const segmentSeconds = hasTime ? draft.targetSeconds - previousSeconds : null;
+  const segmentSeconds = hasTime ? draft.segmentSeconds : null;
+  const cumulativeSeconds = hasTime ? previousSeconds + draft.segmentSeconds : null;
   const remainingDistance = hasDistance ? course.distanceKm - draft.distanceKm : null;
-  const remainingSeconds = hasTime ? course.targetSeconds - draft.targetSeconds : null;
+  const remainingSeconds = hasTime ? course.targetSeconds - cumulativeSeconds : null;
+  const paceRemaining = Number.isFinite(remainingDistance) && Number.isFinite(remainingSeconds) && remainingDistance > 0 && remainingSeconds > 0
+    ? remainingSeconds / remainingDistance
+    : null;
   const warnings = getCheckpointDraftMessages(course, draft, previous);
 
   return `
@@ -1130,11 +1378,13 @@ function renderCheckpointPreview(course, draft) {
     </div>
     <div class="meta-grid">
       <div class="metric"><span>Depuis le point précédent</span><strong>${previous ? escapeHtml(previous.name) : "Départ de course"}</strong></div>
-      <div class="metric"><span>Segment</span><strong>${Number.isFinite(segmentDistance) ? formatKm(Math.max(0, segmentDistance)) : "N/A"}</strong></div>
+      <div class="metric"><span>Segment actuel</span><strong>${Number.isFinite(segmentDistance) ? formatKm(Math.max(0, segmentDistance)) : "N/A"}</strong></div>
       <div class="metric"><span>Temps segment</span><strong>${Number.isFinite(segmentSeconds) ? formatTime(Math.max(0, segmentSeconds)) : "N/A"}</strong></div>
       <div class="metric"><span>Allure segment</span><strong>${Number.isFinite(segmentDistance) && Number.isFinite(segmentSeconds) && segmentDistance > 0 ? formatPace(segmentSeconds / segmentDistance) : "N/A"}</strong></div>
+      <div class="metric"><span>Chrono cumulé estimé</span><strong>${Number.isFinite(cumulativeSeconds) ? formatTime(cumulativeSeconds) : "N/A"}</strong></div>
       <div class="metric"><span>Distance restante</span><strong>${Number.isFinite(remainingDistance) ? formatKm(Math.max(0, remainingDistance)) : "N/A"}</strong></div>
       <div class="metric"><span>Temps restant</span><strong>${Number.isFinite(remainingSeconds) ? formatSignedRemaining(remainingSeconds) : "N/A"}</strong></div>
+      <div class="metric"><span>Allure nécessaire ensuite</span><strong>${formatPace(paceRemaining)}</strong></div>
     </div>
     <div class="checkpoint-messages">
       ${warnings.length ? warnings.map((item) => `<p class="inline-message ${item.level}">${escapeHtml(item.text)}</p>`).join("") : `<p class="inline-message good">Ce temps de passage est cohérent avec le plan actuel.</p>`}
@@ -1163,6 +1413,13 @@ function getNextCheckpointForDraft(course, draft) {
 function getCheckpointDraftMessages(course, draft, previous = getPreviousCheckpointForDraft(course, draft)) {
   const messages = [];
   const next = getNextCheckpointForDraft(course, draft);
+  const cumulativeSeconds = Number.isFinite(draft.targetSeconds)
+    ? draft.targetSeconds
+    : previous && Number.isFinite(draft.segmentSeconds)
+      ? previous.targetSeconds + draft.segmentSeconds
+      : Number.isFinite(draft.segmentSeconds)
+        ? draft.segmentSeconds
+        : null;
 
   if (!Number.isFinite(draft.distanceKm)) {
     messages.push({ level: "danger", text: "La distance doit être renseignée." });
@@ -1173,13 +1430,18 @@ function getCheckpointDraftMessages(course, draft, previous = getPreviousCheckpo
   if (previous && draft.distanceKm <= previous.distanceKm) messages.push({ level: "danger", text: "La distance doit être supérieure au checkpoint précédent." });
   if (next && draft.distanceKm >= next.distanceKm) messages.push({ level: "danger", text: "La distance doit rester avant le checkpoint suivant." });
 
-  if (!Number.isFinite(draft.targetSeconds)) {
-    messages.push({ level: "danger", text: "Le temps cible doit être renseigné." });
+  if (!Number.isFinite(draft.segmentSeconds)) {
+    messages.push({ level: "danger", text: "Le temps du segment doit être renseigné." });
     return messages;
   }
-  if (previous && draft.targetSeconds <= previous.targetSeconds) messages.push({ level: "danger", text: "Le temps cible doit être supérieur au temps précédent." });
-  if (next && draft.targetSeconds >= next.targetSeconds) messages.push({ level: "danger", text: "Le temps cible doit rester avant le checkpoint suivant." });
-  if (draft.targetSeconds > course.targetSeconds) messages.push({ level: "warning", text: "Ce checkpoint dépasse l’objectif chrono." });
+  const atStart = !previous && draft.distanceKm === 0;
+  if (atStart && draft.segmentSeconds !== 0) {
+    messages.push({ level: "danger", text: "À 0 km, le chrono de départ doit être à zéro." });
+  } else if (!atStart && draft.segmentSeconds <= 0) {
+    messages.push({ level: "danger", text: "Le temps du segment doit être supérieur à 0." });
+  }
+  if (next && Number.isFinite(cumulativeSeconds) && cumulativeSeconds >= next.targetSeconds) messages.push({ level: "danger", text: "Le chrono cumulé doit rester avant le checkpoint suivant." });
+  if (Number.isFinite(cumulativeSeconds) && cumulativeSeconds > course.targetSeconds) messages.push({ level: "warning", text: "Le plan dépasse l’objectif chrono." });
 
   const remainingDistance = course.distanceKm - draft.distanceKm;
   if (remainingDistance > 0.01) messages.push({ level: "info", text: `Il reste encore ${formatKm(remainingDistance)} à planifier.` });
@@ -1192,9 +1454,10 @@ function renderSplitCard(course, checkpoint, index) {
   const zoneClass = `zone-${slug(checkpoint.zoneType)}`;
   const remainingDistance = Math.max(0, course.distanceKm - checkpoint.distanceKm);
   const remainingSeconds = course.targetSeconds - checkpoint.targetSeconds;
+  const checkpointColor = normalizeCheckpointColor(checkpoint.color);
 
   return `
-    <article class="card split-card checkpoint-row ${zoneClass}">
+    <article class="card split-card checkpoint-row ${zoneClass}" style="${checkpointColorStyle(checkpointColor)}">
       <div class="card-header">
         <div class="checkpoint-title">
           <span class="checkpoint-number">${index + 1}</span>
@@ -1212,11 +1475,12 @@ function renderSplitCard(course, checkpoint, index) {
           <strong>Segment précédent :</strong>
           ${formatKm(split.distanceKm)} en ${formatTime(split.seconds)} · ${formatPace(split.pace)}
         </p>
-        <p>Encore ${formatKm(remainingDistance)} à parcourir · ${formatSignedRemaining(remainingSeconds)} avant l’objectif.</p>
+        <p><strong>Chrono cumulé :</strong> ${formatTime(checkpoint.targetSeconds)} · Encore ${formatKm(remainingDistance)} à parcourir · ${formatSignedRemaining(remainingSeconds)} avant l’objectif.</p>
       </div>
       <div class="meta-grid">
         <div class="metric"><span>Distance depuis départ</span><strong>${formatKm(checkpoint.distanceKm)}</strong></div>
-        <div class="metric"><span>Temps cible</span><strong>${formatTime(checkpoint.targetSeconds)}</strong></div>
+        <div class="metric"><span>Temps segment</span><strong>${formatTime(split.seconds)}</strong></div>
+        <div class="metric"><span>Chrono cumulé</span><strong>${formatTime(checkpoint.targetSeconds)}</strong></div>
         <div class="metric"><span>Allure segment</span><strong>${formatPace(split.pace)}</strong></div>
         <div class="metric"><span>Distance restante</span><strong>${formatKm(remainingDistance)}</strong></div>
       </div>
@@ -1278,15 +1542,15 @@ function renderSummary(courseId) {
             <span class="tag ${routeStatus.className}">${routeStatus.label}</span>
           </div>
           ${routeStatus.ready ? `
-            <p>Parcours dessiné.</p>
+            <p>Parcours rempli · ${routeDesign.points.length} points · ${routeDesign.segments.length} segments.</p>
             <div class="meta-grid">
               <div class="metric"><span>Points</span><strong>${routeDesign.points.length}</strong></div>
               <div class="metric"><span>Segments</span><strong>${routeDesign.segments.length}</strong></div>
             </div>
             <button class="button secondary" type="button" data-route="#route/${course.id}">Modifier le parcours</button>
           ` : `
-            <p class="muted-text">Aucun parcours dessiné pour cette course.</p>
-            <button class="button" type="button" data-route="#route/${course.id}">Dessiner le parcours</button>
+            <p class="muted-text">Parcours à remplir pour visualiser les repères importants.</p>
+            <button class="button" type="button" data-route="#route/${course.id}">Remplir le parcours</button>
           `}
         </article>
 
@@ -1299,14 +1563,15 @@ function renderSummary(courseId) {
             <span class="tag ${splitStatus.className}">${splitStatus.label}</span>
           </div>
           ${course.checkpoints.length ? `
+            <p>Temps de passage remplis · ${course.checkpoints.length} checkpoints.</p>
             <div class="meta-grid">
               <div class="metric"><span>Nombre</span><strong>${course.checkpoints.length}</strong></div>
               <div class="metric"><span>Ravitos prévus</span><strong>${formatShortDuration(metrics.totalAidSeconds)}</strong></div>
             </div>
-            <button class="button secondary" type="button" data-route="#splits/${course.id}">Modifier les temps</button>
+            <button class="button secondary" type="button" data-route="#splits/${course.id}">Modifier les temps de passage</button>
           ` : `
-            <p class="muted-text">Aucun temps de passage préparé.</p>
-            <button class="button" type="button" data-route="#splits/${course.id}">Préparer les temps</button>
+            <p class="muted-text">Temps de passage à remplir avant le mode live.</p>
+            <button class="button" type="button" data-route="#splits/${course.id}">Remplir les temps de passage</button>
           `}
         </article>
 
@@ -1344,7 +1609,12 @@ function renderSummary(courseId) {
   `;
 
   const startButton = app.querySelector("[data-action='start-run']");
-  if (startButton) startButton.addEventListener("click", () => startRun(course.id));
+  if (activeRun && activeRun.status !== "finished") {
+    startButton.textContent = activeRun.courseId === course.id ? "Reprendre le live" : "Voir la session active";
+    startButton.disabled = false;
+    startButton.previousElementSibling.textContent = "Une session est déjà ouverte.";
+  }
+  startButton.addEventListener("click", () => startRun(course.id));
 }
 
 function renderPreparationChecklist(course, routeStatus, splitStatus) {
@@ -1402,11 +1672,12 @@ function renderChecklistItem(item) {
 function renderSummaryCheckpoint(course, checkpoint, index) {
   const split = calculateSplit(course.checkpoints[index - 1] || null, checkpoint);
   return `
-    <article class="card split-card zone-${slug(checkpoint.zoneType)}">
+    <article class="card split-card zone-${slug(checkpoint.zoneType)}" style="${checkpointColorStyle(checkpoint.color)}">
       <h3>${escapeHtml(checkpoint.name)}</h3>
       <div class="tag-row">
         <span class="tag">${formatKm(checkpoint.distanceKm)}</span>
-        <span class="tag">${formatTime(checkpoint.targetSeconds)}</span>
+        <span class="tag">Cumul ${formatTime(checkpoint.targetSeconds)}</span>
+        <span class="tag">Segment ${formatTime(split.seconds)}</span>
         <span class="tag ${zoneTagClass(checkpoint.zoneType)}">${escapeHtml(checkpoint.zoneType)}</span>
         <span class="tag gray">${formatPace(split.pace)}</span>
       </div>
@@ -1636,7 +1907,30 @@ function getSvgPoint(svg, event) {
   };
 }
 
+// Le plan de la session reste stable même si la course est modifiée depuis le menu.
+function getRunCourse() {
+  if (!activeRun) return null;
+  if (!activeRun.plan) {
+    const course = findCourse(activeRun.courseId);
+    if (!course) return null;
+    const { name, distanceKm, targetSeconds } = course;
+    const checkpoints = structuredCloneSafe(course.checkpoints).sort(sortByDistance);
+    if (checkpoints.at(-1)?.distanceKm < distanceKm) {
+      checkpoints.push({
+        id: uid(), name: "Arrivée", distanceKm, targetSeconds,
+        zoneType: "Finish", color: "#b88a12"
+      });
+    }
+    activeRun.plan = { name, distanceKm, targetSeconds, checkpoints };
+  }
+  return activeRun.plan;
+}
+
 function startRun(courseId) {
+  if (activeRun && activeRun.status !== "finished") {
+    location.hash = activeRun.courseId === courseId ? "#live" : "#resume";
+    return;
+  }
   const course = findCourse(courseId);
   if (!course || course.checkpoints.length === 0) {
     showModal("Ajoutez au moins un temps de passage avant de lancer la course.");
@@ -1663,6 +1957,7 @@ function startRun(courseId) {
     finalElapsedSeconds: null
   };
 
+  getRunCourse();
   saveActiveRun();
   location.hash = "#live";
 }
@@ -1692,204 +1987,299 @@ function createHistoryEntry(checkpoint, actualSeconds, timestamp = Date.now()) {
 }
 
 function renderLive() {
-  const course = activeRun ? findCourse(activeRun.courseId) : null;
-  if (!activeRun || !course) {
-    setTitle("Live");
-    app.innerHTML = `
-      <section class="stack">
-        <div class="empty">Aucune course active.</div>
-        <button class="button" type="button" data-route="#home">Retour accueil</button>
-      </section>
-    `;
+  const course = getRunCourse();
+  if (!course) return navigateHome();
+  if (activeRun.status === "finished") {
+    location.hash = `#report/${activeRun.id}`;
     return;
   }
 
-  setTitle("Live");
-  course.checkpoints.sort(sortByDistance);
+  setTitle("Course en direct");
+  document.querySelector("#toast-container")?.replaceChildren();
   app.innerHTML = `
     <section class="live-panel">
-      <div id="segment-mood" class="segment-mood mood-neutral">
-        <span>Segment en cours</span>
-        <strong>Reste propre et régulier.</strong>
+      <header class="race-clock">
+        <div class="race-row">
+          <h2>${escapeHtml(course.name)}</h2>
+          <span id="run-state" class="run-state"></span>
+        </div>
+        <strong id="timer-value" class="timer-value" role="timer">00:00:00</strong>
+        <div class="race-row race-progress">
+          <span id="distance-readout"></span>
+          <span id="goal-readout"></span>
+        </div>
+        <div class="race-track" aria-hidden="true">
+          <div id="distance-fill"></div>
+          ${course.checkpoints.map(point => `<i style="left:${clampPercent(100 * point.distanceKm / course.distanceKm)}%;background:${normalizeCheckpointColor(point.color)}"></i>`).join("")}
+        </div>
+      </header>
+
+      <div id="aid-budget"></div>
+      <div id="live-point"></div>
+      <div class="race-actions">
+        <button class="button success primary-live-button" type="button" data-action="pass-checkpoint">Point passé</button>
+        <button class="button secondary" type="button" data-action="toggle-pause">Pause</button>
       </div>
-      <div class="timer">
-        <span class="timer-label">${escapeHtml(course.name)}</span>
-        <span class="timer-value" id="timer-value">00:00:00</span>
-      </div>
-      <div id="live-status" class="status">Dans le rythme</div>
-      <div id="live-stats" class="live-stats"></div>
-      <div id="live-details" class="live-details"></div>
-      <button class="button success primary-live-button" type="button" data-action="pass-checkpoint">Point passé</button>
+      <div id="last-passage" role="status"></div>
       <details class="live-extra">
-        <summary>Infos de rythme</summary>
-        <div id="live-next"></div>
-      </details>
-      <details class="live-extra">
-        <summary>Distance estimée</summary>
-        <p id="manual-distance-value" class="muted-text">0 km</p>
+        <summary>Distance estimée <span id="manual-distance-value"></span></summary>
         <div class="actions four distance-actions">
-          <button class="button secondary" type="button" data-action="adjust-distance" data-delta="0.1">+0.1 km</button>
-          <button class="button secondary" type="button" data-action="adjust-distance" data-delta="0.5">+0.5 km</button>
+          <button class="button secondary" type="button" data-action="adjust-distance" data-delta="0.1">+0,1 km</button>
+          <button class="button secondary" type="button" data-action="adjust-distance" data-delta="0.5">+0,5 km</button>
           <button class="button secondary" type="button" data-action="edit-distance">Modifier</button>
           <button class="button secondary" type="button" data-action="snap-distance">Recaler</button>
         </div>
+        <div class="gps-controls">
+          <button class="button secondary" type="button" data-action="gps" aria-pressed="false">Activer le GPS</button>
+          <p id="gps-status" role="status"></p>
+          <small>Estimation facultative, écran actif uniquement. Aucune position enregistrée. Les passages restent manuels.</small>
+        </div>
       </details>
-      <div id="last-passage"></div>
-      <div class="actions two secondary-live-actions">
-        <button class="button secondary" type="button" data-action="toggle-pause">Pause</button>
-        <button class="button danger secondary-danger" type="button" data-action="reset-run">Reset</button>
-      </div>
-      <p class="wake-note">Si l’écran se verrouille, le chrono restera correct à la reprise.</p>
-      <details class="card compact-history">
-        <summary>Historique</summary>
+      <details class="live-extra">
+        <summary>Allures et objectif</summary>
+        <div class="meta-grid">
+          <div class="metric"><span>Allure jusqu’au point</span><strong id="point-pace"></strong></div>
+          <div class="metric"><span>Allure jusqu’à l’arrivée</span><strong id="goal-pace"></strong></div>
+          <div class="metric"><span>Distance restante</span><strong id="distance-left"></strong></div>
+          <div class="metric"><span>Objectif</span><strong>${formatTime(course.targetSeconds)}</strong></div>
+        </div>
+        <p id="live-next"></p>
+      </details>
+      <details class="live-extra">
+        <summary>Historique des passages</summary>
         <div id="live-history" class="history-list"></div>
       </details>
-      <button class="button secondary menu-exit-button" type="button" data-action="leave-live-menu">Revenir au menu</button>
+      <p class="wake-note">Si l’écran se verrouille, le chrono restera correct à la reprise.</p>
+      <button class="button ghost reset-live" type="button" data-action="reset-run">Réinitialiser la session</button>
+      <button class="button secondary" type="button" data-action="leave-live-menu">Revenir au menu</button>
     </section>
   `;
 
-  app.querySelector("[data-action='pass-checkpoint']").addEventListener("click", passCheckpoint);
-  app.querySelector("[data-action='toggle-pause']").addEventListener("click", togglePause);
-  app.querySelector("[data-action='reset-run']").addEventListener("click", confirmResetRun);
-  app.querySelector("[data-action='leave-live-menu']").addEventListener("click", confirmLeaveLiveToMenu);
-  app.querySelectorAll("[data-action='adjust-distance']").forEach((button) => {
+  const bind = (action, handler) => app.querySelector(`[data-action="${action}"]`).addEventListener("click", handler);
+  bind("pass-checkpoint", passCheckpoint);
+  bind("toggle-pause", togglePause);
+  bind("reset-run", confirmResetRun);
+  bind("leave-live-menu", confirmLeaveLiveToMenu);
+  bind("edit-distance", editManualDistance);
+  bind("snap-distance", snapDistanceToLastCheckpoint);
+  bind("gps", toggleGps);
+  app.querySelectorAll("[data-action='adjust-distance']").forEach(button => {
     button.addEventListener("click", () => adjustManualDistance(Number(button.dataset.delta)));
   });
-  app.querySelector("[data-action='edit-distance']").addEventListener("click", editManualDistance);
-  app.querySelector("[data-action='snap-distance']").addEventListener("click", snapDistanceToLastCheckpoint);
 
   updateLiveView();
   liveTick = window.setInterval(updateLiveView, 500);
   requestWakeLock();
 }
 
-function updateLiveView() {
-  if (!activeRun) return;
-  const course = findCourse(activeRun.courseId);
-  if (!course) return;
-
-  const elapsedSeconds = getElapsedSeconds(activeRun);
-  const current = course.checkpoints[activeRun.currentIndex] || null;
-  const next = course.checkpoints[activeRun.currentIndex + 1] || null;
-  const liveMetrics = calculateLiveMetrics(course, activeRun, elapsedSeconds);
-  const timer = app.querySelector("#timer-value");
-  const segmentMood = app.querySelector("#segment-mood");
-  const status = app.querySelector("#live-status");
-  const liveStats = app.querySelector("#live-stats");
-  const details = app.querySelector("#live-details");
-  const nextContainer = app.querySelector("#live-next");
-  const history = app.querySelector("#live-history");
-  const lastPassage = app.querySelector("#last-passage");
-  const manualDistanceValue = app.querySelector("#manual-distance-value");
-  const pauseButton = app.querySelector("[data-action='toggle-pause']");
-  const passButton = app.querySelector("[data-action='pass-checkpoint']");
-
-  if (!timer || !segmentMood || !status || !liveStats || !details || !nextContainer || !history || !lastPassage || !manualDistanceValue) return;
-
-  timer.textContent = formatTime(elapsedSeconds);
-  activeRun.currentDistanceKm = liveMetrics.currentDistanceKm;
-  manualDistanceValue.textContent = `${formatKm(liveMetrics.currentDistanceKm)} depuis le départ`;
-  pauseButton.textContent = activeRun.status === "paused" ? "Reprendre" : "Pause";
-  passButton.disabled = !current || activeRun.status === "paused";
-
-  const target = current ? current.targetSeconds : course.targetSeconds;
-  const diff = elapsedSeconds - target;
-  const liveStatus = getStatus(diff);
-  status.className = `status ${liveStatus.className}`;
-  status.textContent = activeRun.status === "paused" ? "Pause active" : liveStatus.label;
-  const mood = getSegmentMood(current);
+function renderLivePoint(course, point, last) {
+  const mood = getSegmentMood(point);
+  const next = course.checkpoints[activeRun.currentIndex + 1];
+  const start = isAutomaticStartCheckpoint(course.checkpoints[0]) ? 1 : 0;
+  const number = activeRun.currentIndex + 1 - start;
+  const count = course.checkpoints.length - start;
   app.className = `app-shell live-${mood.className}`;
-  segmentMood.className = `segment-mood mood-${mood.className}`;
-  segmentMood.innerHTML = `
-    <span>${escapeHtml(mood.label)}</span>
-    <strong>${escapeHtml(mood.message)}</strong>
+  const panel = app.querySelector("#live-point");
+  panel.dataset.point = point.id;
+  panel.innerHTML = `
+    <article class="race-point" style="${checkpointColorStyle(point.color)}">
+      <div class="race-row">
+        <span class="point-number">${next ? "Passage" : "Arrivée"} ${number} / ${count}</span>
+        <strong>${formatKm(point.distanceKm)}</strong>
+      </div>
+      <h2 aria-live="polite">${escapeHtml(point.name)}</h2>
+      <div class="point-times">
+        <div><span>Chrono cible</span><strong>${formatTime(point.targetSeconds)}</strong></div>
+        <div id="point-budget"><span></span><strong></strong></div>
+      </div>
+      <div class="race-advice">
+        <strong>${escapeHtml(point.zoneType || mood.label)}${point.aidSeconds ? ` · Arrêt max. ${point.aidSeconds} s` : ""}</strong>
+        <p>${escapeHtml(point.advice || point.strategy || mood.message)}</p>
+      </div>
+    </article>
   `;
-
-  liveStats.innerHTML = `
-    <div class="card live-stat-card live-main-card">
-      <span>Checkpoint à valider</span>
-      <strong>${current ? escapeHtml(current.name) : "Arrivée passée"}</strong>
-      <small>${current ? `${formatKm(current.distanceKm)} · cible ${formatTime(current.targetSeconds)}` : "Tous les points sont validés"}</small>
+  app.querySelector("#live-next").textContent = next
+    ? `Après ce point : ${next.name} à ${formatKm(next.distanceKm)}.` : "Dernier point avant le bilan.";
+  const passage = app.querySelector("#last-passage");
+  passage.innerHTML = last && number > 1 ? `
+    <div>
+      <strong>${escapeHtml(last.name)} · ${formatTime(last.actualSeconds)}</strong>
+      <span class="diff ${diffClass(last.diffSeconds)}">${formatDiff(last.diffSeconds)}</span>
     </div>
-    <div class="card live-stat-card">
-      <span>Distance restante</span>
-      <strong>${formatKm(liveMetrics.distanceRemaining)}</strong>
-    </div>
-    <div class="card live-stat-card ${liveMetrics.targetRemaining < -180 ? "status-danger" : liveMetrics.targetRemaining < 0 ? "status-warning" : ""}">
-      <span>Temps objectif restant</span>
-      <strong>${formatRemainingTime(liveMetrics.targetRemaining)}</strong>
-    </div>
-  `;
-
-  details.innerHTML = `
-    <div class="card live-target-card">
-      ${current ? `
-        <div class="segment-advice">
-          <span>Conseil du segment en cours</span>
-          <strong>${escapeHtml(current.advice || current.strategy || "Reste régulier.")}</strong>
-        </div>
-      ` : `<p>Tous les temps de passage sont validés.</p>`}
-    </div>
-  `;
-
-  nextContainer.innerHTML = `
-    <div class="card live-next-card">
-      <h2>Infos de rythme</h2>
-      ${current ? `
-        <div class="meta-grid">
-          <div class="metric"><span>Prochain point</span><strong>${escapeHtml(current.name)} dans ${formatKm(liveMetrics.checkpointDistance)}</strong></div>
-          <div class="metric"><span>Temps jusqu’au point</span><strong>${formatRemainingTime(liveMetrics.checkpointRemaining)}</strong></div>
-          <div class="metric"><span>Allure jusqu’au point</span><strong>${formatPace(liveMetrics.paceToCheckpoint)}</strong></div>
-          <div class="metric"><span>Allure restante</span><strong>${formatPace(liveMetrics.paceRemaining)}</strong></div>
-        </div>
-        ${next ? `<p class="muted-text">Après celui-ci : ${escapeHtml(next.name)} à ${formatKm(next.distanceKm)}.</p>` : `<p class="muted-text">Fin de course après ce point.</p>`}
-      ` : `<p>Fin de course après ce point.</p>`}
-    </div>
-  `;
-
-  const last = activeRun.history[activeRun.history.length - 1];
-  lastPassage.innerHTML = last ? renderLastPassage(last) : "";
-
-  history.innerHTML = activeRun.history.length
+    <button type="button" class="button ghost" data-action="undo-pass" aria-label="Annuler le dernier passage">Annuler</button>
+  ` : "";
+  passage.querySelector("button")?.addEventListener("click", () => {
+    confirmDialog(`Annuler le passage « ${last.name} » ? Le chrono continue.`, undoLastPassage);
+  });
+  app.querySelector("#live-history").innerHTML = activeRun.history.length
     ? activeRun.history.slice().reverse().map(renderHistoryItem).join("")
-    : `<div class="empty">Aucun passage enregistré.</div>`;
+    : "<p>Aucun passage enregistré.</p>";
+}
+
+function passageLocked(last) {
+  return last?.distanceBeforeKm != null && Date.now() - Date.parse(last.passedAt) < 1500;
+}
+
+function updateLiveView() {
+  const panel = app.querySelector("#live-point");
+  const course = getRunCourse();
+  if (!panel || !course || activeRun.status === "finished") return;
+  const point = course.checkpoints[activeRun.currentIndex];
+  if (!point) return;
+  const last = activeRun.history.at(-1);
+  // Conserver le focus et les boutons entre deux rafraîchissements du chrono.
+  if (panel.dataset.point !== point.id) renderLivePoint(course, point, last);
+  const elapsed = getElapsedSeconds(activeRun);
+  const m = calculateLiveMetrics(course, activeRun, elapsed);
+  const paused = activeRun.status === "paused";
+  const put = (selector, value) => {
+    const element = app.querySelector(selector);
+    if (element.textContent !== value) element.textContent = value;
+  };
+  put("#timer-value", formatTime(elapsed));
+  put("#aid-budget", m.aidRemaining === null ? "" : m.aidRemaining > 0
+    ? `Ravito · encore ${m.aidRemaining} s` : "Ravito · temps prévu écoulé");
+  app.querySelector("#timer-value").classList.toggle("long-time", elapsed >= 360000);
+  put("#run-state", paused ? "En pause" : "En direct");
+  app.querySelector(".race-clock").classList.toggle("paused", paused);
+  put("#distance-readout", `${formatKm(m.currentDistanceKm)} / ${formatKm(course.distanceKm)}`);
+  put("#goal-readout", `${m.targetRemaining < 0 ? "Dépassé de" : "Reste"} ${formatTime(Math.abs(m.targetRemaining))}`);
+  app.querySelector("#distance-fill").style.width = `${clampPercent(100 * m.currentDistanceKm / course.distanceKm)}%`;
+  put("#point-budget span", m.checkpointRemaining < 0 ? "Cible dépassée de" : "Temps disponible");
+  put("#point-budget strong", formatTime(Math.abs(m.checkpointRemaining)));
+  app.querySelector("#point-budget").className = m.checkpointRemaining < -180 ? "late" : m.checkpointRemaining < 0 ? "behind" : "";
+  put("#point-pace", formatPace(m.paceToCheckpoint));
+  put("#goal-pace", formatPace(m.paceRemaining));
+  put("#distance-left", formatKm(m.distanceRemaining));
+  put("#manual-distance-value", `${gpsWatch !== null ? "GPS" : "Manuel"} · ${formatKm(m.checkpointDistance)} avant le point`);
+
+  const recent = passageLocked(last);
+  const button = app.querySelector("[data-action='pass-checkpoint']");
+  button.disabled = paused || recent;
+  put("[data-action='pass-checkpoint']", recent ? "Point validé" : course.checkpoints.at(-1) === point ? "Valider l’arrivée" : "Point passé");
+  put("[data-action='toggle-pause']", paused ? "Reprendre" : "Pause");
+  const gpsButton = app.querySelector("[data-action='gps']");
+  gpsButton.disabled = paused || !navigator.geolocation;
+  gpsButton.setAttribute("aria-pressed", String(gpsWatch !== null));
+  put("[data-action='gps']", gpsWatch !== null ? "Désactiver le GPS" : "Activer le GPS");
+  put("#gps-status", !navigator.geolocation ? "GPS indisponible. Distance manuelle." : gpsMessage);
 }
 
 function passCheckpoint() {
-  const course = findCourse(activeRun.courseId);
-  const checkpoint = course.checkpoints[activeRun.currentIndex];
-  if (!checkpoint || activeRun.status === "paused") return;
+  if (activeRun?.status !== "running") return;
+  const course = getRunCourse();
+  const checkpoint = course?.checkpoints[activeRun.currentIndex];
+  const last = activeRun.history.at(-1);
+  const now = Date.now();
+  if (!checkpoint || passageLocked(last)) return;
 
   const actualSeconds = getElapsedSeconds(activeRun);
-  const next = course.checkpoints[activeRun.currentIndex + 1] || null;
-
-  activeRun.history.push(createHistoryEntry(checkpoint, actualSeconds));
-
+  const entry = createHistoryEntry(checkpoint, actualSeconds, now);
+  entry.distanceBeforeKm = activeRun.currentDistanceKm;
+  activeRun.history.push(entry);
+  gpsAnchor = null;
   activeRun.currentDistanceKm = checkpoint.distanceKm;
   activeRun.lastCheckpointIndex = activeRun.currentIndex;
   activeRun.currentIndex += 1;
-  lastMessage = `
-    <strong>${escapeHtml(checkpoint.name)}</strong><br>
-    Cible ${formatTime(checkpoint.targetSeconds)} · Réel ${formatTime(actualSeconds)} · ${formatDiff(actualSeconds - checkpoint.targetSeconds)}.
-    ${next && next.advice ? `<br>${escapeHtml(next.advice)}` : ""}
-  `;
-
-  if (activeRun.currentIndex >= course.checkpoints.length) {
+  if (activeRun.currentIndex === course.checkpoints.length) {
     activeRun.finalElapsedSeconds = actualSeconds;
-    activeRun.finishedAt = Date.now();
+    activeRun.finishedAt = now;
     activeRun.status = "finished";
+    stopGps();
   }
-
   saveActiveRun();
-  updateLiveView();
-
   if (activeRun.finishedAt) {
     location.hash = `#report/${activeRun.id}`;
+  } else {
+    updateLiveView();
+    resetScrollToTop();
   }
 }
 
+function undoLastPassage() {
+  const entry = activeRun?.history.at(-1);
+  if (!entry || isAutomaticStartCheckpoint(entry)) return;
+  activeRun.history.pop();
+  activeRun.currentIndex -= 1;
+  activeRun.lastCheckpointIndex = activeRun.currentIndex - 1;
+  activeRun.currentDistanceKm = entry.distanceBeforeKm ?? activeRun.history.at(-1)?.distanceKm ?? 0;
+  gpsAnchor = null;
+  if (activeRun.status === "finished") {
+    activeRun.status = "running";
+    activeRun.finishedAt = null;
+    activeRun.finalElapsedSeconds = null;
+    location.hash = "#live";
+  }
+  saveActiveRun();
+  updateLiveView();
+}
+
+function stopGps() {
+  gpsGeneration++;
+  if (gpsWatch !== null) {
+    navigator.geolocation.clearWatch(gpsWatch);
+    gpsMessage = "GPS arrêté. Distance manuelle.";
+  }
+  gpsWatch = null;
+  gpsAnchor = null;
+}
+
+function toggleGps() {
+  if (gpsWatch !== null) {
+    stopGps();
+  } else if (navigator.geolocation && activeRun?.status === "running") {
+    const generation = ++gpsGeneration;
+    gpsMessage = "Recherche du signal…";
+    const failed = () => {
+      if (generation !== gpsGeneration) return;
+      stopGps();
+      gpsMessage = "GPS indisponible. Distance manuelle.";
+      updateLiveView();
+    };
+    try {
+      gpsWatch = navigator.geolocation.watchPosition(position => {
+        if (generation !== gpsGeneration || activeRun?.status !== "running") return;
+        trackDistance(position);
+        updateLiveView();
+      }, failed, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+    } catch {
+      failed();
+    }
+  }
+  updateLiveView();
+}
+
+// Distance locale approximative sur de très petits déplacements. Aucun tracé stocké.
+function trackDistance({ coords, timestamp }) {
+  const { latitude, longitude, accuracy } = coords;
+  if (![latitude, longitude, accuracy, timestamp].every(Number.isFinite) ||
+      accuracy > 25 || Math.abs(Date.now() - timestamp) > 10000) {
+    gpsMessage = "Signal imprécis. Distance inchangée.";
+    return;
+  }
+  const previous = gpsAnchor;
+  const point = { latitude, longitude, accuracy, timestamp };
+  gpsMessage = `GPS actif · précision ± ${Math.round(accuracy)} m`;
+  if (!previous || timestamp - previous.timestamp > 30000) {
+    gpsAnchor = point;
+    return;
+  }
+  const seconds = (timestamp - previous.timestamp) / 1000;
+  const east = (longitude - previous.longitude) * Math.cos(latitude * Math.PI / 180);
+  const meters = Math.hypot(east, latitude - previous.latitude) * 111195;
+  if (seconds <= 0 || meters < Math.max(6, accuracy, previous.accuracy)) return;
+  if (meters / seconds > 10) {
+    gpsMessage = "Signal instable. Distance inchangée.";
+    return;
+  }
+  gpsAnchor = point;
+  activeRun.currentDistanceKm = clampManualDistance(getRunCourse(), activeRun.currentDistanceKm + meters / 1000);
+  saveActiveRun();
+}
+
 function adjustManualDistance(deltaKm) {
-  const course = activeRun ? findCourse(activeRun.courseId) : null;
+  const course = getRunCourse();
+  gpsAnchor = null;
   if (!activeRun || !course) return;
 
   activeRun.currentDistanceKm = clampManualDistance(
@@ -1901,7 +2291,7 @@ function adjustManualDistance(deltaKm) {
 }
 
 function editManualDistance() {
-  const course = activeRun ? findCourse(activeRun.courseId) : null;
+  const course = getRunCourse();
   if (!activeRun || !course || typeof window.prompt !== "function") return;
 
   const value = window.prompt("Distance estimée en km", String(activeRun.currentDistanceKm ?? 0));
@@ -1913,13 +2303,15 @@ function editManualDistance() {
     return;
   }
 
+  gpsAnchor = null;
   activeRun.currentDistanceKm = clampManualDistance(course, parsed);
   saveActiveRun();
   updateLiveView();
 }
 
 function snapDistanceToLastCheckpoint() {
-  const course = activeRun ? findCourse(activeRun.courseId) : null;
+  const course = getRunCourse();
+  gpsAnchor = null;
   if (!activeRun || !course) return;
 
   activeRun.currentDistanceKm = getLastValidatedDistance(course, activeRun);
@@ -1928,13 +2320,14 @@ function snapDistanceToLastCheckpoint() {
 }
 
 function togglePause() {
-  if (!activeRun) return;
+  if (!activeRun || activeRun.status === "finished") return;
 
   if (activeRun.status === "paused") {
     activeRun.pausedDuration += Date.now() - activeRun.pauseStartedAt;
     activeRun.pauseStartedAt = null;
     activeRun.status = "running";
   } else {
+    stopGps();
     activeRun.pauseStartedAt = Date.now();
     activeRun.status = "paused";
   }
@@ -1943,15 +2336,7 @@ function togglePause() {
   updateLiveView();
 }
 
-function finishRun() {
-  if (!activeRun) return;
 
-  activeRun.finalElapsedSeconds = getElapsedSeconds(activeRun);
-  activeRun.finishedAt = Date.now();
-  activeRun.status = "finished";
-  saveActiveRun();
-  location.hash = `#report/${activeRun.id}`;
-}
 
 function confirmResetRun() {
   confirmDialog("Réinitialiser la course active ? L’historique live sera effacé.", () => {
@@ -1962,7 +2347,11 @@ function confirmResetRun() {
 }
 
 function renderReport() {
-  const course = activeRun ? findCourse(activeRun.courseId) : null;
+  const course = getRunCourse();
+  if (activeRun && activeRun.status !== "finished") {
+    location.hash = "#live";
+    return;
+  }
   if (!activeRun || !course) {
     return navigateHome();
   }
@@ -1975,7 +2364,7 @@ function renderReport() {
   const report = calculateReport(activeRun.history);
 
   app.innerHTML = `
-    ${renderScreenNav(course.id)}
+    ${renderScreenNav(activeRun.courseId)}
     <section class="stack">
       <div class="card">
         <h2>${escapeHtml(course.name)}</h2>
@@ -2006,6 +2395,13 @@ function renderReport() {
     </section>
   `;
 
+  if (activeRun.history.at(-1)?.distanceBeforeKm != null) {
+    const undo = document.createElement("button");
+    undo.className = "button secondary";
+    undo.textContent = "Annuler l’arrivée";
+    undo.addEventListener("click", () => confirmDialog("Annuler le dernier passage et reprendre le chrono, temps écoulé inclus ?", undoLastPassage));
+    app.querySelector(".card").after(undo);
+  }
   app.querySelector("[data-action='clear-report']").addEventListener("click", () => {
     activeRun = null;
     saveActiveRun();
@@ -2024,19 +2420,7 @@ function renderHistoryItem(item) {
   `;
 }
 
-function renderLastPassage(item) {
-  return `
-    <div class="card last-passage status-border-${item.statusClass || getStatus(item.diffSeconds).className}">
-      <h2>Dernier passage</h2>
-      <div class="meta-grid">
-        <div class="metric"><span>Checkpoint</span><strong>${escapeHtml(item.name)}</strong></div>
-        <div class="metric"><span>Réel</span><strong>${formatTime(item.actualSeconds)}</strong></div>
-        <div class="metric"><span>Cible</span><strong>${formatTime(item.targetSeconds)}</strong></div>
-        <div class="metric"><span>Écart</span><strong class="diff ${diffClass(item.diffSeconds)}">${formatDiff(item.diffSeconds)}</strong></div>
-      </div>
-    </div>
-  `;
-}
+
 
 function renderReportItem(item) {
   return `
@@ -2203,8 +2587,12 @@ function calculateLiveMetrics(course, run, elapsedSeconds) {
   const targetRemaining = course.targetSeconds - elapsedSeconds;
   const checkpointDistance = current ? Math.max(0, current.distanceKm - currentDistanceKm) : 0;
   const checkpointRemaining = current ? current.targetSeconds - elapsedSeconds : targetRemaining;
+  const last = run.history.at(-1);
+  const aidSeconds = course.checkpoints[run.currentIndex - 1]?.aidSeconds;
+  const aidLeft = last && aidSeconds > 0 ? aidSeconds - (elapsedSeconds - last.actualSeconds) : null;
 
   return {
+    aidRemaining: aidLeft !== null && aidLeft >= -5 ? Math.max(0, aidLeft) : null,
     currentDistanceKm,
     distanceRemaining,
     targetRemaining,
@@ -2351,7 +2739,7 @@ function validateCheckpointOrder(ordered) {
       break;
     }
     if (ordered[index].targetSeconds <= ordered[index - 1].targetSeconds) {
-      errors.push("Les temps cibles doivent être strictement croissants.");
+      errors.push("Les chronos cumulés doivent rester strictement croissants.");
       break;
     }
   }
@@ -2420,6 +2808,7 @@ function parseTimeInput(value) {
 
 function parseDecimal(value) {
   const normalized = String(value || "").replace(",", ".").trim();
+  if (!normalized) return NaN;
   return Number(normalized);
 }
 
@@ -2434,20 +2823,24 @@ function secondsToParts(seconds) {
 
 function renderDurationPicker(prefix, totalSeconds, label) {
   const parts = secondsToParts(totalSeconds);
+  const fields = [
+    { key: "Hours", text: "Heures", short: "h", value: parts.hours, min: 0, max: "" },
+    { key: "Minutes", text: "Minutes", short: "min", value: parts.minutes, min: 0, max: 59 },
+    { key: "Seconds", text: "Secondes", short: "s", value: parts.seconds, min: 0, max: 59 }
+  ];
   return `
     <div class="duration-picker" data-duration-picker="${prefix}">
-      <div class="duration-field">
-        <label for="${prefix}Hours">Heures</label>
-        <input id="${prefix}Hours" name="${prefix}Hours" type="number" inputmode="numeric" min="0" step="1" value="${parts.hours}">
-      </div>
-      <div class="duration-field">
-        <label for="${prefix}Minutes">Minutes</label>
-        <input id="${prefix}Minutes" name="${prefix}Minutes" type="number" inputmode="numeric" min="0" max="59" step="1" value="${parts.minutes}">
-      </div>
-      <div class="duration-field">
-        <label for="${prefix}Seconds">Secondes</label>
-        <input id="${prefix}Seconds" name="${prefix}Seconds" type="number" inputmode="numeric" min="0" max="59" step="1" value="${parts.seconds}">
-      </div>
+      ${fields.map((field) => `
+        <div class="duration-field">
+          <label for="${prefix}${field.key}">${field.text}</label>
+          <div class="duration-stepper">
+            <button class="duration-adjust" type="button" data-duration-adjust="${prefix}${field.key}" data-delta="-1" aria-label="Diminuer ${field.text.toLowerCase()}">-</button>
+            <input id="${prefix}${field.key}" name="${prefix}${field.key}" type="number" inputmode="numeric" min="${field.min}" ${field.max !== "" ? `max="${field.max}"` : ""} step="1" value="${field.value}">
+            <button class="duration-adjust" type="button" data-duration-adjust="${prefix}${field.key}" data-delta="1" aria-label="Augmenter ${field.text.toLowerCase()}">+</button>
+          </div>
+          <small>${field.short}</small>
+        </div>
+      `).join("")}
       <p class="duration-preview" id="${prefix}-duration-preview">${escapeHtml(label)} : ${formatDurationLabel(totalSeconds)}</p>
     </div>
   `;
@@ -2467,14 +2860,28 @@ function bindDurationPicker(prefix, label) {
   picker.querySelectorAll("input").forEach((input) => {
     input.addEventListener("input", updatePreview);
     input.addEventListener("blur", () => {
-      const max = input.max ? Number(input.max) : null;
-      let value = Math.max(Number(input.min || 0), Math.round(Number(input.value) || 0));
-      if (max !== null && Number.isFinite(max)) value = Math.min(max, value);
-      input.value = String(value);
+      normalizeDurationInput(input);
+      updatePreview();
+    });
+  });
+  picker.querySelectorAll("[data-duration-adjust]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const input = picker.querySelector(`#${button.dataset.durationAdjust}`);
+      if (!input) return;
+      input.value = String((Number(input.value) || 0) + Number(button.dataset.delta || 0));
+      normalizeDurationInput(input);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
       updatePreview();
     });
   });
   updatePreview();
+}
+
+function normalizeDurationInput(input) {
+  const max = input.max ? Number(input.max) : null;
+  let value = Math.max(Number(input.min || 0), Math.round(Number(input.value) || 0));
+  if (max !== null && Number.isFinite(max)) value = Math.min(max, value);
+  input.value = String(value);
 }
 
 function readDurationFromForm(formData, prefix) {
@@ -2542,7 +2949,7 @@ function clampPercent(value) {
 
 function formatDiff(seconds) {
   const safe = Math.round(Number(seconds) || 0);
-  if (Math.abs(safe) < 30) return "Dans le rythme";
+  if (!safe) return "Dans le rythme";
   const label = formatTime(Math.abs(safe));
   return safe < 0 ? `Avance : ${label}` : `Retard : ${label}`;
 }
@@ -2575,7 +2982,7 @@ function showToast(message, type = "neutral") {
   const toast = document.createElement("div");
   toast.className = `toast toast-${type}`;
   toast.textContent = message;
-  container.appendChild(toast);
+  container.replaceChildren(toast);
 
   window.setTimeout(() => {
     toast.classList.add("is-leaving");
@@ -2583,12 +2990,17 @@ function showToast(message, type = "neutral") {
   }, 2600);
 }
 
-function confirmDialog(message, onConfirm, showCancel = true) {
+function confirmDialog(message, onConfirm, showCancel = true, action = "") {
   const template = document.querySelector("#confirm-template");
   const node = template.content.cloneNode(true);
   const backdrop = node.querySelector(".modal-backdrop");
   node.querySelector("#confirm-message").textContent = message;
 
+  if (action) {
+    const ok = node.querySelector("[data-confirm='ok']");
+    ok.className = "button success";
+    ok.textContent = action;
+  }
   if (!showCancel) {
     node.querySelector("[data-confirm='cancel']").style.display = "none";
     node.querySelector("[data-confirm='ok']").textContent = "OK";
@@ -2711,7 +3123,8 @@ function normalizeCheckpoint(item) {
     zoneType: zoneTypes.includes(item.zoneType) ? item.zoneType : "Autre",
     strategy: strategies.includes(item.strategy) ? item.strategy : "Libre",
     advice: item.advice || "",
-    aidSeconds: Math.max(0, Number(item.aidSeconds) || 0)
+    aidSeconds: Math.max(0, Number(item.aidSeconds) || 0),
+    color: normalizeCheckpointColor(item.color || getDefaultCheckpointColor(item))
   };
 }
 
@@ -2768,6 +3181,7 @@ function normalizeActiveRun(run) {
   return {
     id: run.id || uid(),
     courseId: run.courseId,
+    plan: run.plan || null,
     status,
     startTimestamp: run.startTimestamp || run.startedAt || Date.now(),
     pausedDuration: Number(run.pausedDuration ?? run.pauseTotalMs ?? 0),

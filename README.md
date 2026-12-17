@@ -15,7 +15,7 @@ Ce logo est référencé par le manifest, Safari iPhone et le favicon navigateur
 ## Principe
 
 1. Créez une course avec une distance et un objectif chrono.
-2. Dessinez le parcours maintenant ou plus tard.
+2. Remplissez le parcours si vous voulez visualiser vos repères.
 3. Ajoutez vos temps de passage : ravitos, repères, zones difficiles, finish.
 4. Lancez le mode live.
 5. Appuyez sur `Point passé` à chaque ravito ou repère.
@@ -25,30 +25,23 @@ L’application ne crée plus de course d’exemple automatiquement. Une premiè
 
 Si le premier checkpoint est `Départ` à `0 km` et `00:00:00`, il est validé automatiquement. Le premier point manuel devient donc le premier vrai checkpoint après le départ.
 
-## Distance sans GPS
+## Distance et GPS facultatif
 
-Race Split Assistant ne mesure pas automatiquement la distance.
+Par défaut, la distance se recale à chaque passage validé. Dans « Distance estimée », ajustez-la avec +0,1 km, +0,5 km, Modifier ou Recaler.
 
-La distance actuelle est estimée de deux façons :
+Sur HTTPS ou localhost, « Activer le GPS » demande l’autorisation du navigateur. L’application additionne les déplacements entre positions suffisamment précises. Elle ne conserve aucune coordonnée dans le stockage et n’envoie pas de tracé. Le dessin reste un schéma, pas une carte géographique.
 
-- automatiquement à chaque checkpoint validé ;
-- manuellement avec les boutons `+0.1 km`, `+0.5 km`, `Modifier` ou `Recaler`.
-
-Les capteurs du téléphone ne sont pas utilisés, car ils sont trop imprécis pour une stratégie fiable en course. La distance manuelle sert seulement à améliorer les calculs entre deux checkpoints.
+Le suivi s’arrête en pause, au passage en arrière-plan, à la sortie du live ou en cas d’erreur de localisation. Réactivez-le au retour. Les portions manquées ne sont pas reconstituées.
 
 ## Mode live
 
-Le mode live affiche :
+Depuis une course préparée, choisissez « Lancer le live » puis « Démarrer ». Les modifications ultérieures du plan ne changent pas la session en cours.
 
-- chrono global très lisible ;
-- statut : avance, dans le rythme, retard léger, gros retard ;
-- checkpoint à valider ;
-- distance restante ;
-- temps objectif restant ;
-- prochain point et distance jusqu’à ce point ;
-- allure nécessaire restante ;
-- conseil du segment ;
-- dernier passage validé.
+- Le temps disponible correspond à la cible du prochain point, pas à une avance mesurée.
+- « Point passé » enregistre l’écart réel. Un arrêt prévu déclenche un décompte sans arrêter le chrono.
+- Les doubles appuis sont filtrés pendant 1,5 seconde. « Annuler » restaure le point et la distance estimée avant validation.
+- Si le dernier point est avant la ligne, le live ajoute uniquement pour cette session une arrivée à la distance et au temps de l’objectif.
+- « Valider l’arrivée » ouvre le bilan. « Annuler l’arrivée » reprend le chrono en incluant le temps écoulé.
 
 Le chrono est calculé avec `Date.now()`. Il reste donc cohérent si le téléphone est verrouillé, si l’application passe en arrière-plan ou si l’écran se rafraîchit moins souvent.
 
@@ -85,11 +78,11 @@ Champs principaux :
 - objectif chrono avec des champs séparés heures, minutes et secondes ;
 - type de course ;
 - notes personnelles ;
-- choix du moment pour dessiner le parcours : maintenant ou plus tard.
+- choix des sections à remplir tout de suite : parcours ou temps de passage.
 
 ## Dessiner le parcours
 
-Depuis le tableau de bord d’une course, utilisez `Dessiner le parcours`.
+Depuis le tableau de bord d’une course, utilisez `Remplir le parcours` ou `Modifier le parcours`.
 
 L’éditeur SVG permet de :
 
@@ -110,13 +103,13 @@ Chaque temps de passage contient :
 
 - nom ;
 - distance cumulée depuis le départ ;
-- temps cible cumulé avec des champs heures, minutes et secondes ;
+- temps prévu pour le segment avec des champs heures, minutes et secondes ;
 - type de zone ;
 - stratégie ;
 - conseil personnel ;
 - temps ravito max si nécessaire.
 
-Les temps de passage sont triés par distance. Les distances et temps cibles doivent rester strictement croissants. Un avertissement apparaît si le dernier point ne correspond pas à la distance totale.
+L’application calcule automatiquement le chrono cumulé, la distance du segment, l’allure du segment, la distance restante et le temps restant. Les temps de passage sont triés par distance. Les distances et chronos cumulés doivent rester strictement croissants. Un avertissement apparaît si le dernier point ne correspond pas à la distance totale.
 
 ## Exporter et importer
 
@@ -159,6 +152,7 @@ Le projet est un site statique. Publiez simplement ces fichiers à la racine du 
 - `app.js`
 - `manifest.json`
 - `service-worker.js`
+- `assets/logo.png`
 - `README.md`
 
 Dans GitHub, activez `Settings > Pages`, choisissez la branche à publier, puis ouvrez l’URL GitHub Pages fournie. Les chemins sont relatifs, donc l’application fonctionne aussi dans un sous-dossier de dépôt.
@@ -171,6 +165,7 @@ Le service worker met en cache :
 - `style.css`
 - `app.js`
 - `manifest.json`
+- `assets/logo.png`
 
 Après un premier chargement, l’application peut fonctionner hors ligne.
 
@@ -189,8 +184,8 @@ Pendant le mode live, l’application essaie d’utiliser Screen Wake Lock si le
 
 ## Limites
 
-- Pas de GPS.
-- Pas de détection automatique de distance.
+- Le GPS facultatif peut dériver, notamment en ville, et consomme davantage de batterie.
+- Les passages ne sont jamais validés automatiquement par la localisation.
 - Pas d’API externe.
 - La précision dépend des checkpoints validés et des ajustements manuels.
 - Les données restent dans le navigateur utilisé.

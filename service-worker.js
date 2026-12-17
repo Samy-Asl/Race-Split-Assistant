@@ -1,6 +1,6 @@
 "use strict";
 
-const CACHE_NAME = "race-split-assistant-v4";
+const CACHE_NAME = "race-split-assistant-v7";
 const ASSETS = [
   "./",
   "./index.html",
@@ -20,7 +20,7 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) => Promise.all(
       keys
-        .filter((key) => key !== CACHE_NAME)
+        .filter((key) => key.startsWith("race-split-assistant-") && key !== CACHE_NAME)
         .map((key) => caches.delete(key))
     ))
   );
